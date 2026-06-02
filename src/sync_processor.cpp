@@ -122,15 +122,55 @@ bool SyncProcessor::bootstrapAlignment() {
         return false;   // not enough data yet — at least one side is still warming up
     }
 
+    const size_t orbInitial = orbBuf_.size();
+    const size_t evsInitial = evsBuf_.size();
+
+    bool foundSameSeq = false;
+    uint64_t selectedSeq = 0;
+    size_t selectedOrbIdx = 0;
+    size_t selectedEvsIdx = 0;
+
+    for (size_t oi = 0; oi < orbBuf_.size(); ++oi) {
+        const uint64_t orbSeq = orbBuf_[oi].producedSeq;
+        if (orbSeq == 0) continue;
+        for (size_t ei = 0; ei < evsBuf_.size(); ++ei) {
+            if (evsBuf_[ei].sliceSeq == orbSeq && orbSeq >= selectedSeq) {
+                foundSameSeq = true;
+                selectedSeq = orbSeq;
+                selectedOrbIdx = oi;
+                selectedEvsIdx = ei;
+            }
+        }
+    }
+
+    if (!foundSameSeq) {
+        static auto lastNoMatchLog = std::chrono::steady_clock::now() - std::chrono::seconds(5);
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(now - lastNoMatchLog).count() >= 1.0) {
+            lastNoMatchLog = now;
+            Log::LogBlock blk("Bootstrap Waiting Same Seq");
+            blk.kv("Orb initial", orbInitial);
+            blk.kv("Evs initial", evsInitial);
+            blk.kv("Orb front seq", orbBuf_.empty() ? 0 : orbBuf_.front().producedSeq);
+            blk.kv("Orb latest seq", orbBuf_.empty() ? 0 : orbBuf_.back().producedSeq);
+            blk.kv("Evs front slice", evsBuf_.empty() ? 0 : evsBuf_.front().sliceSeq);
+            blk.kv("Evs latest slice", evsBuf_.empty() ? 0 : evsBuf_.back().sliceSeq);
+            blk.kv("Producer Orb frames", orbbec_.producedFrameCount());
+            blk.kv("Producer Evs slices", prophesee_.slicesProduced());
+            Log::banner(blk.title(), blk.body());
+        }
+        return false;
+    }
+
     size_t orbDiscarded = 0;
-    while (orbBuf_.size() > 1) {
+    while (orbDiscarded < selectedOrbIdx) {
         orbBuf_.pop_front();
         orbDiscarded++;
         orbDropCount_++;
     }
 
     size_t evsDiscarded = 0;
-    while (evsBuf_.size() > 1) {
+    while (evsDiscarded < selectedEvsIdx) {
         evsBuf_.pop_front();
         evsDiscarded++;
         evsDropCount_++;
@@ -143,8 +183,23 @@ bool SyncProcessor::bootstrapAlignment() {
 
     {
         Log::LogBlock blk("Bootstrap Alignment");
+        blk.kv("Mode", "same-program-seq");
+        blk.kv("Min samples", MIN_BOOTSTRAP_SAMPLES);
+        blk.kv("Orb initial", orbInitial);
+        blk.kv("Evs initial", evsInitial);
         blk.kv("Orb discarded", orbDiscarded);
         blk.kv("Evs discarded", evsDiscarded);
+        blk.kv("Selected seq", selectedSeq);
+        blk.kv("Orb selected", "seq=" + std::to_string(orbBuf_.front().producedSeq)
+               + " color_idx=" + std::to_string(orbBuf_.front().colorFrameIndex)
+               + " ts=" + std::to_string(orbBuf_.front().colorTimestampUs) + " us");
+        blk.kv("Evs selected", "slice=" + std::to_string(evsBuf_.front().sliceSeq)
+               + " trig=" + std::to_string(evsBuf_.front().triggerStartSeq)
+               + "->" + std::to_string(evsBuf_.front().triggerEndSeq)
+               + " ts=" + std::to_string(evsBuf_.front().startTs)
+               + "->" + std::to_string(evsBuf_.front().endTs) + " us");
+        blk.kv("Producer Orb frames", orbbec_.producedFrameCount());
+        blk.kv("Producer Evs slices", prophesee_.slicesProduced());
         blk.kv("OrbTs", std::to_string(orbTs) + " us");
         blk.kv("EvsTs", std::to_string(evsTs) + " us");
         blk.kv("Delta (evs-orb)", std::to_string(deltaOrbToEvs_) + " us");
@@ -285,6 +340,34 @@ void SyncProcessor::syncLoop() {
             pair.visualMappedColorTimestampUs = pair.mappedColorTimestampUs - rgbEventVisualOffsetUs_;
             pair.visualClockDiffUs = visualClockDiff;
             pair.valid       = true;
+
+            if (pairLogCount_ < 30) {
+                ++pairLogCount_;
+                Log::info("Sync", "Pair produced #" + std::to_string(pair.seqNum)
+                          + " log_idx=" + std::to_string(pairLogCount_)
+                          + " orb_seq=" + std::to_string(pair.orbbec.producedSeq)
+                          + " color_idx=" + std::to_string(pair.orbbec.colorFrameIndex)
+                          + " depth_idx=" + std::to_string(pair.orbbec.depthFrameIndex)
+                          + " raw_color_idx=" + std::to_string(pair.orbbec.rawColorFrameIndex)
+                          + " raw_depth_idx=" + std::to_string(pair.orbbec.rawDepthFrameIndex)
+                          + " color_ts=" + std::to_string(pair.orbbec.colorTimestampUs)
+                          + " mapped_color_ts=" + std::to_string(pair.mappedColorTimestampUs)
+                          + " visual_mapped_color_ts=" + std::to_string(pair.visualMappedColorTimestampUs)
+                          + " event_slice=" + std::to_string(pair.events.sliceSeq)
+                          + " event_trigger_seq=" + std::to_string(pair.events.triggerStartSeq)
+                          + "->" + std::to_string(pair.events.triggerEndSeq)
+                          + " event_start=" + std::to_string(pair.events.startTs)
+                          + " event_end=" + std::to_string(pair.events.endTs)
+                          + " events=" + std::to_string(pair.events.events.size())
+                          + " best_idx=" + std::to_string(bestIdx)
+                          + " best_diff=" + std::to_string(bestDiff)
+                          + " clock_diff=" + std::to_string(clockDiff)
+                          + " visual_clock_diff=" + std::to_string(visualClockDiff)
+                          + " delta_orb_to_evs=" + std::to_string(pairDeltaOrbToEvs)
+                          + " rgb_event_offset=" + std::to_string(rgbEventVisualOffsetUs_)
+                          + " orb_buf_after=" + std::to_string(orbBuf_.size())
+                          + " evs_buf_after=" + std::to_string(evsBuf_.size()));
+            }
 
             pairCount_++;
             totalPairCount_++;

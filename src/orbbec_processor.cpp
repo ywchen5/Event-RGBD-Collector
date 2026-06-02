@@ -625,6 +625,7 @@ void OrbbecProcessor::processingLoop() {
                 frame.depthMetadata = depthMeta;
                 frame.rawColorMetadata = rawColorMeta;
                 frame.rawDepthMetadata = rawDepthMeta;
+                frame.producedSeq = producedFrameCount_.fetch_add(1) + 1;
                 frame.colorAutoExposure = cachedColorAutoExposure;
                 frame.colorExposure = cachedColorExposure;
                 frame.colorGain = cachedColorGain;

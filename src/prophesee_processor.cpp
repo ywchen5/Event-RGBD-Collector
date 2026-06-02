@@ -252,6 +252,7 @@ void PropheseeProcessor::processingLoop() {
                         slice.endTs   = currentTrigTs;
                         slice.triggerStartSeq = lastTriggerSeq_;
                         slice.triggerEndSeq = currentTriggerSeq;
+                        slice.sliceSeq = slicesProduced_.fetch_add(1) + 1;
                         slice.valid   = true;
 
                         {

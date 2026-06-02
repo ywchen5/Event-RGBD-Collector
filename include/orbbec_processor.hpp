@@ -75,6 +75,7 @@ struct OrbbecFrameData {
     uint64_t depthFrameIndex = 0;
     uint64_t rawColorFrameIndex = 0;
     uint64_t rawDepthFrameIndex = 0;
+    uint64_t producedSeq = 0;
     uint64_t rawColorTimestampUs = 0;
     uint64_t rawDepthTimestampUs = 0;
     uint64_t rawColorSystemTimestampUs = 0;
@@ -163,8 +164,10 @@ private:
 
     // ── Stats (readable from SyncProcessor monitor) ─────────────────────
     std::atomic<double> orbFps_{0.0};
+    std::atomic<uint64_t> producedFrameCount_{0};
 public:
     double fps() const { return orbFps_.load(); }
+    uint64_t producedFrameCount() const { return producedFrameCount_.load(); }
 private:
 
     // ── Threading ──────────────────────────────────────────────────────
