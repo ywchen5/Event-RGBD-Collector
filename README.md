@@ -78,6 +78,8 @@ initialization; use `MJPG` as the baseline.
 `frame\sync_timestamps.csv` also records trigger/frame sequence diagnostics:
 
 - `event_trigger_start_seq`, `event_trigger_end_seq`: accepted Prophesee trigger sequence for each event slice.
+- `event_trigger_*_host_receipt_us`: process-local `steady_clock` time when the Prophesee trigger callback was received.
+- `orbbec_host_arrival_us`: process-local `steady_clock` time when the Orbbec frameset returned from `waitForFrames`.
 - `rgb_frame_index`, `depth_frame_index`: Orbbec aligned frame indices.
 - `raw_rgb_frame_index`, `raw_depth_frame_index`: Orbbec raw frame indices before alignment.
 - `rgb_color_format`: actual Orbbec color frame format enum value.
@@ -90,9 +92,63 @@ initialization; use `MJPG` as the baseline.
 - `*_meta_frame_number`, `*_meta_exposure`, `*_meta_gpio_input_data`: Orbbec metadata for checking frame sequence, exposure changes, and trigger/GPIO state.
 - `*_meta_type_0` ... `*_meta_type_33`: all raw `OBFrameMetadataType` values exposed by `hasMetadata()` / `getMetadataValue()`.
 
+Synchronization uses the aligned Orbbec `rgb_frame_index` (`color_idx` in the
+log) and the event slice `event_trigger_start_seq`. The required
+`color_idx - trigger_start_seq` offset is fixed to `0`, so subsequent pairs
+must have equal sequence numbers. Timestamps are retained for diagnostics and
+visual timing checks only.
+
+Before bootstrap, the collector waits until either stream has queued five
+startup samples, clears both local and producer queues, waits 100 ms for
+in-flight SDK data, then clears both queues again. Bootstrap uses only fresh
+trigger data received after this purge and discards any sequence number that is
+already too old to have an equal partner.
+
 Missing Orbbec metadata is written as `-1`.  Compare `rgb_raw_ts_us`,
 `raw_rgb_meta_sensor_timestamp`, and `raw_rgb_meta_frame_number` first when
-checking whether the saved RGB visual content is offset from the timestamp used
-for event pairing.
+checking whether the saved RGB visual content is offset from the paired event
+slice.
+
+The host receipt fields share one process-local clock and are intended for
+startup-latency experiments. They include SDK and USB delivery latency, so they
+must not be interpreted as direct electrical trigger timestamps.
+
+### Two-trigger diagnostic
+
+Use this mode to compare the direct output caused by exactly two accepted
+Prophesee rising-edge triggers:
+
+```powershell
+.\scanner_cpp_optim.exe --two-trigger-diagnostic --color-exposure 100
+```
+
+The earlier `--single-trigger-diagnostic` flag is accepted as a deprecated
+alias and runs the same two-trigger diagnostic.
+
+The program disables sync, recording, and visualisation; keeps the first two
+Orbbec RGBD framesets; publishes one Prophesee event slice for trigger sequence
+`0 -> 1`; prints their indices and host receipt times; saves RGB, raw depth,
+colourised depth, and event images under
+`<output>\two_trigger_diagnostic`; then exits. In this mode an empty event
+interval is still published so trigger reception can be verified.
+
+It also creates a `Parallel-Projection-test` compatible session under
+`<output>\two_trigger_diagnostic\projection_session`. The two RGBD frames use
+prefixes `000000` and `000001`; the same `0 -> 1` event slice is written for
+both prefixes so their projected RGB and event overlays can be compared.
+
+### Startup trigger latency experiment
+
+The `Bootstrap Alignment` log includes `First Orb - Trigger` and
+`Estimated frame offset`. Compare these values across repeated runs:
+
+1. Start the hardware trigger first, then start the collector.
+2. Start the collector first, wait until both cameras are initialized, then
+   start the hardware trigger.
+
+Use the same USB port, trigger frequency, exposure, and stream profiles for all
+runs. A stable offset in the first case but a variable offset in the second case
+indicates startup or SDK delivery latency after trigger activation. Confirm any
+electrical timing hypothesis separately with an oscilloscope at the camera pins.
 
 If the program reports `Orbbec camera initialization failed: No device found`, first verify that Windows Device Manager sees the camera, then rerun the metadata registration script above. This error usually means the SDK cannot enumerate a connected device, not that the RGBD pipeline logic is broken.

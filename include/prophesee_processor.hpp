@@ -39,6 +39,8 @@ struct EventSliceData {
     int64_t endTs   = 0;   // µs – timestamp of the slice-end trigger
     uint64_t triggerStartSeq = 0;
     uint64_t triggerEndSeq = 0;
+    int64_t triggerStartHostReceiptUs = 0;
+    int64_t triggerEndHostReceiptUs = 0;
     bool valid      = false;
 };
 
@@ -76,7 +78,8 @@ public:
      * @param filePath            Optional RAW file path.  If empty, the first available live camera is used.
      */
     explicit PropheseeProcessor(int accumulationTimeUs = 33000,
-                                const std::string &filePath = "");
+                                const std::string &filePath = "",
+                                bool twoTriggerDiagnostic = false);
     ~PropheseeProcessor();
 
     /// Start the processing thread.  Non-blocking.
@@ -118,6 +121,8 @@ private:
     int height_ = 0;
     int accumulationTimeUs_;
     std::string filePath_;
+    bool twoTriggerDiagnostic_ = false;
+    bool twoTriggerIgnoreLogged_ = false;
 
     // ── Stats (readable from SyncProcessor monitor) ─────────────────────
     std::atomic<double> evsFps_{0.0};
@@ -146,6 +151,7 @@ private:
     // ── Trigger-slicing state (owned by the worker thread – no mutex) ──
     std::vector<CdEvent> eventBuffer_;
     int64_t              lastTriggerTs_ = 0;
+    int64_t              lastTriggerHostReceiptUs_ = 0;
     uint64_t             lastTriggerSeq_ = 0;
     bool                 triggerActive_ = false;
 
@@ -156,8 +162,12 @@ private:
     static constexpr int64_t MIN_TRIGGER_INTERVAL_US = 20000;  // 20 ms (~50 Hz max)
     std::atomic<uint64_t> trigAccepted_{0};
     std::atomic<uint64_t> trigRejected_{0};
+    std::atomic<int64_t> firstTriggerHostReceiptUs_{0};
+    std::atomic<int64_t> firstTriggerDeviceTimestampUs_{0};
 public:
     uint64_t trigAccepted() const { return trigAccepted_.load(); }
     uint64_t trigRejected() const { return trigRejected_.load(); }
+    int64_t firstTriggerHostReceiptUs() const { return firstTriggerHostReceiptUs_.load(); }
+    int64_t firstTriggerDeviceTimestampUs() const { return firstTriggerDeviceTimestampUs_.load(); }
 private:
 };

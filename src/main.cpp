@@ -19,6 +19,11 @@
 #include <exception>
 #include <algorithm>
 #include <cctype>
+#include <vector>
+#include <filesystem>
+#include <cstddef>
+
+#include <H5Cpp.h>
 
 // OpenCV for visualisation
 #include <opencv2/core.hpp>
@@ -100,6 +105,8 @@ static std::string getPositional(int argc, char *argv[]) {
         // Skip known flags and their values
         if (std::strcmp(argv[i], "--store") == 0) continue;
         if (std::strcmp(argv[i], "--no-display") == 0) continue;
+        if (std::strcmp(argv[i], "--two-trigger-diagnostic") == 0) continue;
+        if (std::strcmp(argv[i], "--single-trigger-diagnostic") == 0) continue;
         if (std::strcmp(argv[i], "--output") == 0 ||
             std::strcmp(argv[i], "-o") == 0 ||
             std::strcmp(argv[i], "--max-synced-pairs") == 0 ||
@@ -209,6 +216,52 @@ static cv::Mat cdFrameToMat(const CdFrameData &cd) {
     return {};
 }
 
+static cv::Mat eventSliceToMat(const EventSliceData &slice, int width, int height) {
+    if (width <= 0 || height <= 0) return {};
+
+    cv::Mat image(height, width, CV_8UC3, cv::Scalar(128, 128, 128));
+    for (const auto &event : slice.events) {
+        if (event.x >= width || event.y >= height) continue;
+        image.at<cv::Vec3b>(event.y, event.x) =
+            event.p > 0 ? cv::Vec3b(0, 0, 255) : cv::Vec3b(255, 0, 0);
+    }
+    return image;
+}
+
+static void writeProjectionEventH5(const std::filesystem::path &path,
+                                   const EventSliceData &slice) {
+    H5::CompType fileType(sizeof(uint16_t) * 2 + sizeof(int16_t) + sizeof(int64_t));
+    size_t offset = 0;
+    fileType.insertMember("x", offset, H5::PredType::NATIVE_UINT16);
+    offset += sizeof(uint16_t);
+    fileType.insertMember("y", offset, H5::PredType::NATIVE_UINT16);
+    offset += sizeof(uint16_t);
+    fileType.insertMember("p", offset, H5::PredType::NATIVE_INT16);
+    offset += sizeof(int16_t);
+    fileType.insertMember("t", offset, H5::PredType::NATIVE_INT64);
+
+    H5::CompType memoryType(sizeof(CdEvent));
+    memoryType.insertMember("x", offsetof(CdEvent, x), H5::PredType::NATIVE_UINT16);
+    memoryType.insertMember("y", offsetof(CdEvent, y), H5::PredType::NATIVE_UINT16);
+    memoryType.insertMember("p", offsetof(CdEvent, p), H5::PredType::NATIVE_INT16);
+    memoryType.insertMember("t", offsetof(CdEvent, t), H5::PredType::NATIVE_INT64);
+
+    const hsize_t dims[1] = {static_cast<hsize_t>(slice.events.size())};
+    H5::DataSpace dataSpace(1, dims);
+    H5::H5File file(path.string(), H5F_ACC_TRUNC);
+    H5::DataSet dataSet = file.createDataSet("events", fileType, dataSpace);
+    if (!slice.events.empty()) {
+        dataSet.write(slice.events.data(), memoryType);
+    }
+
+    H5::DataSpace attrSpace(H5S_SCALAR);
+    const auto attrType = H5::PredType::NATIVE_INT64;
+    const int64_t startTs = slice.startTs;
+    const int64_t endTs = slice.endTs;
+    file.createAttribute("start_ts", attrType, attrSpace).write(attrType, &startTs);
+    file.createAttribute("end_ts", attrType, attrSpace).write(attrType, &endTs);
+}
+
 /// Render a terminal-style log panel (black background, coloured text).
 /// Uses very small monospace font to maximise the number of visible lines.
 // @code-review: this is a simple implementation for demonstration, can be optimized and enhanced (e.g. support markdown-like formatting, or even HTML).
@@ -299,6 +352,9 @@ int main(int argc, char *argv[]) {
     // ── Parse arguments ─────────────────────────────────────────────────
     bool storeEnabled   = hasFlag(argc, argv, "--store");
     bool displayEnabled = !hasFlag(argc, argv, "--no-display");
+    bool twoTriggerDiagnostic =
+        hasFlag(argc, argv, "--two-trigger-diagnostic") ||
+        hasFlag(argc, argv, "--single-trigger-diagnostic");
     std::string outputRoot = getFlagValue(argc, argv, "--output",
                              getFlagValue(argc, argv, "-o", "./output"));
     int64_t maxSyncedPairs = getInt64FlagValue(argc, argv, "--max-synced-pairs", 0);
@@ -357,13 +413,21 @@ int main(int argc, char *argv[]) {
                   + std::to_string(rgbEventOffsetUs) + " us.");
     }
     Log::info("Main", "Orbbec color format: " + colorControl.colorFormatName);
+    if (twoTriggerDiagnostic) {
+        Log::info("Main", "Two-trigger diagnostic enabled. Sync, recording, and visualisation are disabled.");
+        if (hasFlag(argc, argv, "--single-trigger-diagnostic")) {
+            Log::warn("Main", "--single-trigger-diagnostic is deprecated; running two-trigger diagnostic so one event slice can be produced.");
+        }
+        storeEnabled = false;
+        displayEnabled = false;
+    }
 
     // ════════════════════════════════════════════════════════════════════
     //  1.  Orbbec camera  –  runs in its own thread
     // ════════════════════════════════════════════════════════════════════
     std::unique_ptr<OrbbecProcessor> orbbec;
     try {
-        orbbec = std::make_unique<OrbbecProcessor>(colorControl);
+        orbbec = std::make_unique<OrbbecProcessor>(colorControl, twoTriggerDiagnostic);
         orbbec->start();  // launches the processing thread
     }
     catch (const std::exception &e) {
@@ -384,9 +448,9 @@ int main(int argc, char *argv[]) {
 
     try {
         if (!rawFile.empty()) {
-            prophesee = std::make_unique<PropheseeProcessor>(33000, rawFile);
+            prophesee = std::make_unique<PropheseeProcessor>(33000, rawFile, twoTriggerDiagnostic);
         } else {
-            prophesee = std::make_unique<PropheseeProcessor>();
+            prophesee = std::make_unique<PropheseeProcessor>(33000, "", twoTriggerDiagnostic);
         }
         prophesee->start();  // launches the processing thread
         hasEventCam = true;
@@ -394,6 +458,129 @@ int main(int argc, char *argv[]) {
     catch (const std::exception &e) {
         Log::error("Main", std::string("Prophesee camera not available: ") + e.what());
         Log::info("Main", "Running Orbbec-only mode. Press Ctrl+C to quit.");
+    }
+
+    if (twoTriggerDiagnostic) {
+        if (!hasEventCam) {
+            Log::error("Main", "Two-trigger diagnostic requires both cameras.");
+            orbbec->stop();
+            return 3;
+        }
+
+        Log::info("Main", "Waiting for two Prophesee rising-edge triggers, two Orbbec framesets, and one event slice...");
+        std::vector<OrbbecFrameData> orbFrames;
+        EventSliceData eventSlice;
+        while (!g_stop.load()) {
+            OrbbecFrameData orbFrame;
+            while (orbFrames.size() < 2 && orbbec->popFrame(orbFrame)) {
+                if (orbFrame.valid) {
+                    orbFrames.push_back(std::move(orbFrame));
+                }
+            }
+            if (!eventSlice.valid) {
+                prophesee->popSlice(eventSlice);
+            }
+
+            if (orbFrames.size() == 2 && eventSlice.valid) {
+                Log::LogBlock blk("Two Trigger Diagnostic");
+                blk.kv("Event trigger seq", std::to_string(eventSlice.triggerStartSeq)
+                       + "->" + std::to_string(eventSlice.triggerEndSeq));
+                blk.kv("Event trigger device ts", std::to_string(eventSlice.startTs)
+                       + "->" + std::to_string(eventSlice.endTs) + " us");
+                blk.kv("Event trigger host receipt",
+                       std::to_string(eventSlice.triggerStartHostReceiptUs)
+                       + "->" + std::to_string(eventSlice.triggerEndHostReceiptUs) + " us");
+                blk.kv("Event count", eventSlice.events.size());
+                for (size_t i = 0; i < orbFrames.size(); ++i) {
+                    const auto &frame = orbFrames[i];
+                    const std::string prefix = "Orbbec frame " + std::to_string(i);
+                    blk.kv(prefix + " indices", "color=" + std::to_string(frame.colorFrameIndex)
+                           + " depth=" + std::to_string(frame.depthFrameIndex)
+                           + " raw_color=" + std::to_string(frame.rawColorFrameIndex)
+                           + " raw_depth=" + std::to_string(frame.rawDepthFrameIndex));
+                    blk.kv(prefix + " device ts", "color=" + std::to_string(frame.colorTimestampUs)
+                           + " depth=" + std::to_string(frame.depthTimestampUs) + " us");
+                    blk.kv(prefix + " host arrival",
+                           std::to_string(frame.hostArrivalTimestampUs) + " us");
+                    blk.kv(prefix + " - trigger start host",
+                           std::to_string(frame.hostArrivalTimestampUs
+                                          - eventSlice.triggerStartHostReceiptUs) + " us");
+                    blk.kv(prefix + " - trigger end host",
+                           std::to_string(frame.hostArrivalTimestampUs
+                                          - eventSlice.triggerEndHostReceiptUs) + " us");
+                }
+                Log::banner(blk.title(), blk.body());
+
+                try {
+                    const std::filesystem::path diagnosticDir =
+                        std::filesystem::path(outputRoot) / "two_trigger_diagnostic";
+                    std::filesystem::create_directories(diagnosticDir);
+                    const std::filesystem::path projectionSessionDir =
+                        diagnosticDir / "projection_session";
+                    const std::filesystem::path projectionFrameDir =
+                        projectionSessionDir / "frame";
+                    const std::filesystem::path projectionEventDir =
+                        projectionSessionDir / "event";
+                    std::filesystem::create_directories(projectionFrameDir);
+                    std::filesystem::create_directories(projectionEventDir);
+
+                    const cv::Mat eventImage = eventSliceToMat(
+                        eventSlice, prophesee->sensorWidth(), prophesee->sensorHeight());
+                    if (!eventImage.empty()) {
+                        cv::imwrite((diagnosticDir / "event_slice_0_1.png").string(), eventImage);
+                    }
+
+                    for (size_t i = 0; i < orbFrames.size(); ++i) {
+                        const auto &frame = orbFrames[i];
+                        const std::string index = std::to_string(i);
+                        const std::string prefix = i == 0 ? "000000" : "000001";
+
+                        const cv::Mat rgb = decodeColor(frame);
+                        if (!rgb.empty()) {
+                            cv::imwrite((diagnosticDir / ("rgb_" + index + ".jpg")).string(), rgb);
+                            cv::imwrite((projectionFrameDir / (prefix + "_rgb.jpg")).string(), rgb);
+                        }
+
+                        if (!frame.depthData.empty()) {
+                            const cv::Mat depthRaw(
+                                frame.depthHeight, frame.depthWidth, CV_16UC1,
+                                const_cast<uint16_t *>(frame.depthData.data()));
+                            cv::imwrite((diagnosticDir / ("depth_raw_" + index + ".png")).string(),
+                                        depthRaw);
+                            cv::imwrite((projectionFrameDir / (prefix + "_depth.png")).string(),
+                                        depthRaw);
+                        }
+
+                        const cv::Mat depthColor = coloriseDepth(frame);
+                        if (!depthColor.empty()) {
+                            cv::imwrite((diagnosticDir / ("depth_color_" + index + ".png")).string(),
+                                        depthColor);
+                        }
+
+                        writeProjectionEventH5(
+                            projectionEventDir / (prefix + ".h5"), eventSlice);
+                    }
+
+                    Log::info("Main", "Two-trigger diagnostic images saved to: "
+                              + diagnosticDir.string());
+                    Log::info("Main", "Parallel-Projection-test session saved to: "
+                              + projectionSessionDir.string());
+                    Log::info("Main", "Run projection with: ImagePairProcessor.exe \""
+                              + projectionSessionDir.string()
+                              + "\" D:\\ywchen\\Parallel-Projection-test\\data\\stereo_config.json \""
+                              + (diagnosticDir / "projection_output").string() + "\"");
+                }
+                catch (const std::exception &e) {
+                    Log::error("Main", std::string("Failed to save diagnostic images: ") + e.what());
+                }
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        prophesee->stop();
+        orbbec->stop();
+        return g_stop.load() ? 1 : 0;
     }
 
     // ════════════════════════════════════════════════════════════════════

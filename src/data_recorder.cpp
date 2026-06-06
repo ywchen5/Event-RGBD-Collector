@@ -405,6 +405,11 @@ void DataRecorder::writeEventHdf5(const WriteTask &task) {
             H5::Attribute aTrigEnd = file.createAttribute("trigger_end_seq", attrType, attrSpace);
             aTrigEnd.write(attrType, &triggerEndSeq);
 
+            writeInt64Attr(file, attrType, attrSpace, "trigger_start_host_receipt_us",
+                           task.events.triggerStartHostReceiptUs);
+            writeInt64Attr(file, attrType, attrSpace, "trigger_end_host_receipt_us",
+                           task.events.triggerEndHostReceiptUs);
+
             int64_t visualOffsetUs = task.rgbEventVisualOffsetUs;
             int64_t visualMappedColorTs = task.visualMappedColorTimestampUs;
 
@@ -439,6 +444,8 @@ void DataRecorder::writeEventHdf5(const WriteTask &task) {
                            static_cast<int64_t>(task.orbbec.rawColorGlobalTimestampUs));
             writeInt64Attr(file, attrType, attrSpace, "orbbec_raw_depth_global_ts_us",
                            static_cast<int64_t>(task.orbbec.rawDepthGlobalTimestampUs));
+            writeInt64Attr(file, attrType, attrSpace, "orbbec_host_arrival_us",
+                           task.orbbec.hostArrivalTimestampUs);
             writeInt64Attr(file, attrType, attrSpace, "orbbec_color_format",
                            static_cast<int64_t>(task.orbbec.colorFormat));
             writeInt64Attr(file, attrType, attrSpace, "orbbec_color_prop_auto_exposure",
@@ -664,6 +671,7 @@ void DataRecorder::writeImages(const WriteTask &task) {
                     << "raw_rgb_ts_us,raw_depth_ts_us,"
                     << "raw_rgb_system_ts_us,raw_depth_system_ts_us,"
                     << "raw_rgb_global_ts_us,raw_depth_global_ts_us,"
+                    << "orbbec_host_arrival_us,"
                     << "rgb_color_format,"
                     << "rgb_prop_auto_exposure,rgb_prop_exposure,rgb_prop_gain,"
                     << "rgb_prop_auto_white_balance,rgb_prop_white_balance,"
@@ -676,6 +684,7 @@ void DataRecorder::writeImages(const WriteTask &task) {
                     << "rgb_mapped_event_ts_us,depth_mapped_event_ts_us,"
                     << "rgb_event_visual_offset_us,rgb_visual_mapped_event_ts_us,"
                     << "event_start_ts_us,event_end_ts_us,event_trigger_start_seq,event_trigger_end_seq,"
+                    << "event_trigger_start_host_receipt_us,event_trigger_end_host_receipt_us,"
                     << "delta_orbbec_to_event_us,event_minus_rgb_mapped_us,event_minus_rgb_visual_mapped_us,"
                     << "depth_minus_rgb_raw_us,depth_minus_rgb_mapped_us\n";
             }
@@ -704,6 +713,7 @@ void DataRecorder::writeImages(const WriteTask &task) {
                 << task.orbbec.rawDepthSystemTimestampUs << ","
                 << task.orbbec.rawColorGlobalTimestampUs << ","
                 << task.orbbec.rawDepthGlobalTimestampUs << ","
+                << task.orbbec.hostArrivalTimestampUs << ","
                 << static_cast<int>(task.orbbec.colorFormat) << ","
                 << task.orbbec.colorAutoExposure << ","
                 << task.orbbec.colorExposure << ","
@@ -725,6 +735,8 @@ void DataRecorder::writeImages(const WriteTask &task) {
                 << task.eventEndTs << ","
                 << task.eventTriggerStartSeq << ","
                 << task.eventTriggerEndSeq << ","
+                << task.events.triggerStartHostReceiptUs << ","
+                << task.events.triggerEndHostReceiptUs << ","
                 << task.deltaOrbToEvsUs << ","
                 << task.clockDiffUs << ","
                 << task.visualClockDiffUs << ","

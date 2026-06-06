@@ -81,6 +81,7 @@ struct OrbbecFrameData {
     uint64_t rawDepthSystemTimestampUs = 0;
     uint64_t rawColorGlobalTimestampUs = 0;
     uint64_t rawDepthGlobalTimestampUs = 0;
+    int64_t hostArrivalTimestampUs = 0;
 
     OrbbecMetadataSnapshot colorMetadata;
     OrbbecMetadataSnapshot depthMetadata;
@@ -110,7 +111,8 @@ struct OrbbecFrameData {
  */
 class OrbbecProcessor {
 public:
-    explicit OrbbecProcessor(const OrbbecColorControlConfig &colorControl = {});
+    explicit OrbbecProcessor(const OrbbecColorControlConfig &colorControl = {},
+                             bool twoTriggerDiagnostic = false);
     ~OrbbecProcessor();
 
     /// Start the processing thread.  Non-blocking.
@@ -149,6 +151,8 @@ private:
 
     bool hasColor_ = false;
     OrbbecColorControlConfig colorControl_;
+    bool twoTriggerDiagnostic_ = false;
+    size_t diagnosticFramesPublished_ = 0;
 
     // ── Color intrinsics (for FOV computation) ─────────────────────────
     struct Intrinsics {
@@ -165,6 +169,9 @@ private:
     std::atomic<double> orbFps_{0.0};
 public:
     double fps() const { return orbFps_.load(); }
+    int64_t firstFrameHostArrivalUs() const { return firstFrameHostArrivalUs_.load(); }
+    uint64_t firstFrameColorIndex() const { return firstFrameColorIndex_.load(); }
+    uint64_t firstFrameDepthIndex() const { return firstFrameDepthIndex_.load(); }
 private:
 
     // ── Threading ──────────────────────────────────────────────────────
@@ -179,4 +186,7 @@ private:
     std::atomic<bool>           newFrameReady_{false};
 
     bool firstFrameLogged_ = false;
+    std::atomic<int64_t> firstFrameHostArrivalUs_{0};
+    std::atomic<uint64_t> firstFrameColorIndex_{0};
+    std::atomic<uint64_t> firstFrameDepthIndex_{0};
 };

@@ -90,6 +90,42 @@ void SyncProcessor::setCallback(PairCallback cb) {
     callback_ = std::move(cb);
 }
 
+void SyncProcessor::purgeStartupQueues() {
+    size_t orbDiscarded = orbBuf_.size();
+    size_t evsDiscarded = evsBuf_.size();
+    orbBuf_.clear();
+    evsBuf_.clear();
+
+    OrbbecFrameData orbTmp;
+    while (orbbec_.popFrame(orbTmp)) {
+        orbDiscarded++;
+    }
+
+    EventSliceData evsTmp;
+    while (prophesee_.popSlice(evsTmp)) {
+        evsDiscarded++;
+    }
+
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(STARTUP_PURGE_SLEEP_MS));
+
+    while (orbbec_.popFrame(orbTmp)) {
+        orbDiscarded++;
+    }
+    while (prophesee_.popSlice(evsTmp)) {
+        evsDiscarded++;
+    }
+
+    orbDropCount_ += orbDiscarded;
+    evsDropCount_ += evsDiscarded;
+
+    Log::info("Sync", "Startup purge complete after "
+              + std::to_string(STARTUP_PURGE_SLEEP_MS)
+              + " ms. Orb discarded=" + std::to_string(orbDiscarded)
+              + " Evs discarded=" + std::to_string(evsDiscarded)
+              + ". Waiting for fresh trigger data.");
+}
+
 // @code-review: here the bootstrap alignment procedure also indicates that we 
 // can not do re-activation on trigger for now. The system has to be restarted
 // if the trigger is deactivated and reactivated.
@@ -106,40 +142,62 @@ void SyncProcessor::setCallback(PairCallback cb) {
 //  completely different domains — e.g. Orbbec ~45 billion us vs
 //  Prophesee ~16 million us).
 //
-//  Strategy:
-//    1. Wait until both buffers have ≥ MIN_BOOTSTRAP_SAMPLES entries,
-//       which proves both devices are actively streaming.
-//    2. Flush all but the LAST entry on each side - the most recent
-//       data is the only data that can possibly be co-triggered.
-//    3. Initialise deltaOrbToEvs_ from that pair.
-//    4. The first few pairs after this may still have a residual
-//       offset, but the EMA drift-tracking (alpha=0.1) converges
-//       within ~10 frames.
+//  Strategy after the startup purge:
+//    1. Advance only the side whose sequence number is older.
+//    2. Stop at the first equal sequence pair without consuming it.
+//    3. Initialise deltaOrbToEvs_ for timestamp diagnostics only.
 //
 bool SyncProcessor::bootstrapAlignment() {
-    if (orbBuf_.size() < MIN_BOOTSTRAP_SAMPLES ||
-        evsBuf_.size() < MIN_BOOTSTRAP_SAMPLES) {
-        return false;   // not enough data yet — at least one side is still warming up
-    }
-
     size_t orbDiscarded = 0;
-    while (orbBuf_.size() > 1) {
-        orbBuf_.pop_front();
-        orbDiscarded++;
-        orbDropCount_++;
+    size_t evsDiscarded = 0;
+
+    while (!orbBuf_.empty() && !evsBuf_.empty()) {
+        const int64_t colorIdx =
+            static_cast<int64_t>(orbBuf_.front().colorFrameIndex);
+        const int64_t targetTriggerStartSeq =
+            colorIdx - COLOR_IDX_TO_TRIGGER_START_OFFSET;
+        const int64_t triggerStartSeq =
+            static_cast<int64_t>(evsBuf_.front().triggerStartSeq);
+
+        if (triggerStartSeq < targetTriggerStartSeq) {
+            evsBuf_.pop_front();
+            evsDiscarded++;
+            evsDropCount_++;
+            continue;
+        }
+
+        if (triggerStartSeq > targetTriggerStartSeq) {
+            orbBuf_.pop_front();
+            orbDiscarded++;
+            orbDropCount_++;
+            continue;
+        }
+
+        break;
     }
 
-    size_t evsDiscarded = 0;
-    while (evsBuf_.size() > 1) {
-        evsBuf_.pop_front();
-        evsDiscarded++;
-        evsDropCount_++;
+    if (orbBuf_.empty() || evsBuf_.empty()) {
+        return false;
     }
 
     int64_t orbTs = static_cast<int64_t>(orbBuf_.front().colorTimestampUs);
     int64_t evsTs = evsBuf_.front().startTs;
+    const int64_t selectedColorIdx = static_cast<int64_t>(orbBuf_.front().colorFrameIndex);
+    const int64_t selectedTriggerStartSeq =
+        static_cast<int64_t>(evsBuf_.front().triggerStartSeq);
+    const int64_t selectedTriggerEndSeq =
+        static_cast<int64_t>(evsBuf_.front().triggerEndSeq);
     deltaOrbToEvs_ = evsTs - orbTs;
     initialDelta_  = deltaOrbToEvs_;
+    const int64_t firstOrbHostUs = orbbec_.firstFrameHostArrivalUs();
+    const int64_t firstTriggerHostUs = prophesee_.firstTriggerHostReceiptUs();
+    const int64_t firstObservationDiffUs =
+        (firstOrbHostUs != 0 && firstTriggerHostUs != 0) ? firstOrbHostUs - firstTriggerHostUs : 0;
+    const int64_t estimatedFirstObservationOffsetFrames =
+        static_cast<int64_t>(std::llround(static_cast<double>(firstObservationDiffUs) / FRAME_INTERVAL_US));
+    const int64_t selectedOrbHostUs = orbBuf_.front().hostArrivalTimestampUs;
+    const int64_t selectedTriggerStartHostUs = evsBuf_.front().triggerStartHostReceiptUs;
+    const int64_t selectedTriggerEndHostUs = evsBuf_.front().triggerEndHostReceiptUs;
 
     {
         Log::LogBlock blk("Bootstrap Alignment");
@@ -148,6 +206,22 @@ bool SyncProcessor::bootstrapAlignment() {
         blk.kv("OrbTs", std::to_string(orbTs) + " us");
         blk.kv("EvsTs", std::to_string(evsTs) + " us");
         blk.kv("Delta (evs-orb)", std::to_string(deltaOrbToEvs_) + " us");
+        blk.kv("Selected color_idx", selectedColorIdx);
+        blk.kv("Selected trigger seq", std::to_string(selectedTriggerStartSeq)
+               + "->" + std::to_string(selectedTriggerEndSeq));
+        blk.kv("Required color_idx - trigger_start_seq",
+               COLOR_IDX_TO_TRIGGER_START_OFFSET);
+        blk.kv("First Orb host", std::to_string(firstOrbHostUs) + " us");
+        blk.kv("First Trigger host", std::to_string(firstTriggerHostUs) + " us");
+        blk.kv("First Orb - Trigger", std::to_string(firstObservationDiffUs) + " us");
+        blk.kv("Estimated frame offset", estimatedFirstObservationOffsetFrames);
+        blk.kv("First Orb indices", "color=" + std::to_string(orbbec_.firstFrameColorIndex())
+               + " depth=" + std::to_string(orbbec_.firstFrameDepthIndex()));
+        blk.kv("Selected Orb host", std::to_string(selectedOrbHostUs) + " us");
+        blk.kv("Selected trigger host", std::to_string(selectedTriggerStartHostUs)
+               + "->" + std::to_string(selectedTriggerEndHostUs) + " us");
+        blk.kv("Selected Orb - trig start", std::to_string(selectedOrbHostUs - selectedTriggerStartHostUs) + " us");
+        blk.kv("Selected Orb - trig end", std::to_string(selectedOrbHostUs - selectedTriggerEndHostUs) + " us");
         Log::banner(blk.title(), blk.body());
     }
 
@@ -198,15 +272,31 @@ void SyncProcessor::syncLoop() {
             }
         }
 
-        // ── 2.5  Bootstrap: wait for enough data, then align ────────
+        // Discard startup and in-flight samples once either stream proves
+        // that trigger-driven data is flowing.
+        if (!startupPurgeComplete_ &&
+            (orbBuf_.size() >= STARTUP_PURGE_THRESHOLD ||
+             evsBuf_.size() >= STARTUP_PURGE_THRESHOLD)) {
+            Log::info("Sync", "Startup purge threshold reached. OrbBuf:"
+                      + std::to_string(orbBuf_.size())
+                      + " EvsBuf:" + std::to_string(evsBuf_.size()));
+            purgeStartupQueues();
+            startupPurgeComplete_ = true;
+            continue;
+        }
+
+        // ── 2.5  Bootstrap: wait for fresh data, then align ─────────
         if (!aligned_) {
-            if (!bootstrapAlignment()) {
+            if (!startupPurgeComplete_ || !bootstrapAlignment()) {
                 // Not ready yet – log status occasionally
                 auto now = std::chrono::steady_clock::now();
                 double elapsed = std::chrono::duration<double>(now - lastMonitor).count();
                 if (elapsed >= MONITOR_INTERVAL_SEC) {
-                    Log::info("Sync", "Waiting for bootstrap…  OrbBuf:" + std::to_string(orbBuf_.size())
-                             + "  EvsBuf:" + std::to_string(evsBuf_.size()));
+                    const std::string phase = startupPurgeComplete_
+                        ? "Waiting for fresh bootstrap"
+                        : "Waiting for startup purge threshold";
+                    Log::info("Sync", phase + "... OrbBuf:" + std::to_string(orbBuf_.size())
+                             + " EvsBuf:" + std::to_string(evsBuf_.size()));
                     lastMonitor = now;
                 }
 
@@ -218,53 +308,41 @@ void SyncProcessor::syncLoop() {
             // Bootstrap just succeeded – fall through to pairing
         }
 
-        // ── 3. Nearest-timestamp pairing ────────────────────────────
+        // ── 3. Color-index / trigger-sequence pairing ───────────────
         //
-        //    The event camera produces N trigger slices per Orbbec
-        //    frame (N >= 1, typically 2 at 60 Hz triggers vs 30 fps).
-        //    For each Orbbec frame, find the event slice with the
-        //    closest mapped timestamp, pair them, discard extras.
-        //    No REALIGN / RE-BOOTSTRAP needed.
+        //    Match the Orbbec color frame index to the event slice's
+        //    trigger-start sequence using the fixed zero offset.
+        //    Timestamps are diagnostics only.
         //
         while (!orbBuf_.empty() && !evsBuf_.empty()) {
+            const int64_t colorIdx =
+                static_cast<int64_t>(orbBuf_.front().colorFrameIndex);
+            const int64_t targetTriggerStartSeq =
+                colorIdx - COLOR_IDX_TO_TRIGGER_START_OFFSET;
+            const int64_t triggerStartSeq =
+                static_cast<int64_t>(evsBuf_.front().triggerStartSeq);
 
-            int64_t orbTs       = static_cast<int64_t>(orbBuf_.front().colorTimestampUs);
-            int64_t pairDeltaOrbToEvs = deltaOrbToEvs_;
-            int64_t mappedOrbTs = orbTs + pairDeltaOrbToEvs;
-            int64_t visualMappedOrbTs = mappedOrbTs - rgbEventVisualOffsetUs_;
-
-            // --- Find closest event slice ------------------------------------
-            size_t  bestIdx  = 0;
-            int64_t bestDiff = std::abs(evsBuf_[0].startTs - visualMappedOrbTs);
-
-            for (size_t i = 1; i < evsBuf_.size(); ++i) {
-                int64_t diff = std::abs(evsBuf_[i].startTs - visualMappedOrbTs);
-                if (diff < bestDiff) {
-                    bestDiff = diff;
-                    bestIdx  = i;
-                } else {
-                    break;   // timestamps are monotonic
-                }
-            }
-
-            // If the best candidate is the very last entry AND still
-            // in the future, wait for more slices before committing.
-            if (bestIdx == evsBuf_.size() - 1 &&
-                evsBuf_[bestIdx].startTs > visualMappedOrbTs + FRAME_INTERVAL_US) {
-                break;
-            }
-
-            // Discard earlier event slices (extras from N:1 ratio)
-            for (size_t i = 0; i < bestIdx; ++i) {
+            if (triggerStartSeq < targetTriggerStartSeq) {
                 evsBuf_.pop_front();
                 evsDropCount_++;
+                continue;
+            }
+
+            if (triggerStartSeq > targetTriggerStartSeq) {
+                orbBuf_.pop_front();
+                orbDropCount_++;
+                continue;
             }
 
             // Pop matched pair
             auto evsData = std::move(evsBuf_.front());  evsBuf_.pop_front();
             auto orbData = std::move(orbBuf_.front());  orbBuf_.pop_front();
 
-            int64_t evsTs     = evsData.startTs;
+            int64_t orbTs = static_cast<int64_t>(orbData.colorTimestampUs);
+            int64_t evsTs = evsData.startTs;
+            int64_t pairDeltaOrbToEvs = deltaOrbToEvs_;
+            int64_t mappedOrbTs = orbTs + pairDeltaOrbToEvs;
+            int64_t visualMappedOrbTs = mappedOrbTs - rgbEventVisualOffsetUs_;
             int64_t clockDiff = evsTs - mappedOrbTs;
             int64_t visualClockDiff = evsTs - visualMappedOrbTs;
 
@@ -383,6 +461,8 @@ void SyncProcessor::syncLoop() {
             blk.kv("OrbBuf", orbBuf_.size());
             blk.kv("EvsBuf", evsBuf_.size());
             blk.kv("PairQueue", pairQueueSize());
+            blk.kv("Required color_idx - trigger_start_seq",
+                   COLOR_IDX_TO_TRIGGER_START_OFFSET);
             blk.kv("Drift", std::to_string(drift) + " us");
             blk.kvf("AvgClockDiff", avgDiff, 1, " us");
             blk.kvf("MaxClockDiff", maxDiff, 1, " us");

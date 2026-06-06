@@ -16,10 +16,9 @@
  * @brief A synchronised pair: one Orbbec frame matched with one event slice.
  *
  *        Because both sensors are driven by the *same* hardware trigger,
- *        the Nth Orbbec frameset and the Nth event slice are physically
- *        co-captured.  The SyncProcessor simply pairs them by arrival
- *        order, which is far more robust than timestamp-domain matching
- *        across two independent device clocks.
+ *        the Orbbec color frame index and event trigger-start sequence
+ *        identify the same hardware trigger. SyncProcessor pairs frames
+ *        only when those sequence numbers are equal.
  */
 struct SyncedPair {
     OrbbecFrameData  orbbec;
@@ -61,8 +60,9 @@ struct SyncedPair {
  *      • Exactly 1 Orbbec frameset  (depth + color)
  *      • Exactly 1 event slice      (events between two trigger edges)
  *
- *  They always arrive in the same order.  Therefore the simplest and
- *  most robust matching is: pair #N with #N.
+ *  They always arrive in the same order. Matching requires:
+ *
+ *      color_frame_index == event_trigger_start_seq
  *
  *  A small ring-buffer on each side absorbs jitter in case one sensor
  *  delivers slightly faster than the other.  We keep a clock-offset
@@ -71,7 +71,7 @@ struct SyncedPair {
  *
  *  Strategy hierarchy (in order of priority):
  *  ──────────────────────────────────────────
- *  1. **Sequence pairing** – always consume the oldest from each buffer.
+ *  1. **Sequence pairing** – require color frame index == trigger-start seq.
  *  2. **Stall guard**      – if one buffer grows > MAX_LEAD while the
  *                            other is empty, the leading sensor is too
  *                            far ahead; drop its oldest frame to stay
@@ -115,9 +115,10 @@ public:
 
 private:
     void syncLoop();
+    void purgeStartupQueues();
  
-    /// Bootstrap: find the first truly matching pair by timestamp
-    /// nearest-neighbour, discard startup junk, and initialise delta.
+    /// Bootstrap: find the first equal color-index / trigger-start sequence
+    /// pair without consuming it, then initialise timestamp diagnostics.
     /// Returns true once alignment is established.
     bool bootstrapAlignment();
 
@@ -126,11 +127,13 @@ private:
     PropheseeProcessor &prophesee_;
 
     // ── Bootstrap state ────────────────────────────────────────────────
-    //    Before aligned_==true we are in startup phase: accumulate data
-    //    from both sides, then find the first real match.  This handles
-    //    the case where one device starts much earlier than the other.
+    //    Once either side reaches STARTUP_PURGE_THRESHOLD, discard all
+    //    startup and in-flight samples, then bootstrap from fresh data.
     bool     aligned_               = false;
-    static constexpr size_t MIN_BOOTSTRAP_SAMPLES = 5;  // need >=5 on each side
+    bool     startupPurgeComplete_  = false;
+    static constexpr size_t STARTUP_PURGE_THRESHOLD = 5;
+    static constexpr int STARTUP_PURGE_SLEEP_MS = 100;
+    static constexpr int64_t COLOR_IDX_TO_TRIGGER_START_OFFSET = 0;
 
     // ── Internal FIFO buffers ──────────────────────────────────────────
     //    Drain the per-sensor front-buffers into these deques so that
@@ -149,10 +152,9 @@ private:
     int64_t  rgbEventVisualOffsetUs_ = 0;
     static constexpr double DRIFT_ALPHA = 0.1;
 
-    // ── Nearest-timestamp pairing ───────────────────────────────────────
-    //    For each Orbbec frame, pick the event slice with the closest
-    //    mapped timestamp.  Extra slices (from N:1 trigger ratio) are
-    //    silently discarded.  No REALIGN / RE-BOOTSTRAP needed.
+    // ── Timestamp diagnostics ───────────────────────────────────────────
+    //    Timestamps are retained for monitoring and visualisation only.
+    //    They never decide which Orbbec frame and event slice are paired.
     static constexpr int64_t FRAME_INTERVAL_US = 33333;  // 30 fps
 
     // ── Sequence counter ───────────────────────────────────────────────

@@ -4,14 +4,26 @@
 #include <cstring>
 #include <algorithm>
 
+namespace {
+
+int64_t steadyNowUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+} // namespace
+
 // ============================================================================
 //  Construction / Destruction
 // ============================================================================
 
 PropheseeProcessor::PropheseeProcessor(int accumulationTimeUs,
-                                       const std::string &filePath)
+                                       const std::string &filePath,
+                                       bool twoTriggerDiagnostic)
     : accumulationTimeUs_(accumulationTimeUs)
     , filePath_(filePath)
+    , twoTriggerDiagnostic_(twoTriggerDiagnostic)
 {
     // ── Open the camera ────────────────────────────────────────────────
     if (filePath_.empty()) {
@@ -191,7 +203,16 @@ void PropheseeProcessor::processingLoop() {
             for (auto it = begin; it != end; ++it) {
                 if (it->p != 1) continue;   // only rising edges
 
+                if (twoTriggerDiagnostic_ && trigAccepted_.load() >= 2) {
+                    if (!twoTriggerIgnoreLogged_) {
+                        Log::info("Prophesee", "Two-trigger diagnostic: ignoring subsequent triggers.");
+                        twoTriggerIgnoreLogged_ = true;
+                    }
+                    continue;
+                }
+
                 int64_t currentTrigTs = static_cast<int64_t>(it->t);
+                const int64_t currentTriggerHostReceiptUs = steadyNowUs();
                 
                 // @code-review: maybe a crucial part!!!
                 // ── Minimum-interval filter ─────────────────────────
@@ -214,7 +235,10 @@ void PropheseeProcessor::processingLoop() {
                     // ── First trigger activation ───────────────────────
                     triggerActive_ = true;
                     lastTriggerTs_ = currentTrigTs;
+                    lastTriggerHostReceiptUs_ = currentTriggerHostReceiptUs;
                     lastTriggerSeq_ = currentTriggerSeq;
+                    firstTriggerHostReceiptUs_.store(currentTriggerHostReceiptUs);
+                    firstTriggerDeviceTimestampUs_.store(currentTrigTs);
 
                     // Any events in the buffer that are AFTER the trigger
                     // belong to the first slice interval → keep them.
@@ -226,7 +250,8 @@ void PropheseeProcessor::processingLoop() {
                         });
                     eventBuffer_.erase(keep, eventBuffer_.end());
 
-                    Log::info("Prophesee", "First trigger at " + std::to_string(currentTrigTs) + " us");
+                    Log::info("Prophesee", "First trigger at " + std::to_string(currentTrigTs)
+                              + " us host_receipt=" + std::to_string(currentTriggerHostReceiptUs) + " us");
                 } else {
                     // ── Subsequent trigger → slice the buffered events ──
                     // Partition: events with t <= currentTrigTs go into
@@ -245,13 +270,15 @@ void PropheseeProcessor::processingLoop() {
                     eventBuffer_ = std::move(remaining);
 
                     // Publish slice
-                    if (!sliceEvents.empty()) {
+                    if (!sliceEvents.empty() || twoTriggerDiagnostic_) {
                         EventSliceData slice;
                         slice.events  = std::move(sliceEvents);
                         slice.startTs = lastTriggerTs_;
                         slice.endTs   = currentTrigTs;
                         slice.triggerStartSeq = lastTriggerSeq_;
                         slice.triggerEndSeq = currentTriggerSeq;
+                        slice.triggerStartHostReceiptUs = lastTriggerHostReceiptUs_;
+                        slice.triggerEndHostReceiptUs = currentTriggerHostReceiptUs;
                         slice.valid   = true;
 
                         {
@@ -265,6 +292,7 @@ void PropheseeProcessor::processingLoop() {
                     }
 
                     lastTriggerTs_ = currentTrigTs;
+                    lastTriggerHostReceiptUs_ = currentTriggerHostReceiptUs;
                     lastTriggerSeq_ = currentTriggerSeq;
                 }
             }

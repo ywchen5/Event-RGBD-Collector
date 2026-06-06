@@ -9,6 +9,12 @@
 
 namespace {
 
+int64_t steadyNowUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 int64_t readMetadataOrDefault(const std::shared_ptr<ob::Frame> &frame,
                               OBFrameMetadataType type) {
     if (!frame) return -1;
@@ -138,8 +144,10 @@ std::string boolRangeToString(const OBBoolPropertyRange &range) {
 //  Construction / Destruction
 // ============================================================================
 
-OrbbecProcessor::OrbbecProcessor(const OrbbecColorControlConfig &colorControl)
-    : colorControl_(colorControl) {
+OrbbecProcessor::OrbbecProcessor(const OrbbecColorControlConfig &colorControl,
+                                 bool twoTriggerDiagnostic)
+    : colorControl_(colorControl)
+    , twoTriggerDiagnostic_(twoTriggerDiagnostic) {
     // ── Create pipeline & obtain device ────────────────────────────────
     pipeline_ = std::make_shared<ob::Pipeline>();
     device_   = pipeline_->getDevice();
@@ -488,6 +496,7 @@ void OrbbecProcessor::processingLoop() {
             // Wait up to 200 ms for a frameset (> 1 frame period at 30fps)
             auto frameSet = pipeline_->waitForFrames(200);
             if (!frameSet) continue;
+            const int64_t hostArrivalTimestampUs = steadyNowUs();
 
             // ── Pre-check: both depth & color must be present ──────────
             // The Align filter crashes (pFrame is nullptr) if either
@@ -520,6 +529,7 @@ void OrbbecProcessor::processingLoop() {
             auto colorFrame = aligned->colorFrame();
 
             if (!depthFrame || !colorFrame) continue;
+            if (twoTriggerDiagnostic_ && diagnosticFramesPublished_ >= 2) continue;
 
             // ── Timestamps ─────────────────────────────────────────────
             uint64_t oColorTs = colorFrame->timeStampUs();
@@ -535,11 +545,15 @@ void OrbbecProcessor::processingLoop() {
 
             // First-frame logging (mirrors the Python version)
             if (!firstFrameLogged_) {
+                firstFrameHostArrivalUs_.store(hostArrivalTimestampUs);
+                firstFrameColorIndex_.store(rawColor->index());
+                firstFrameDepthIndex_.store(rawDepth->index());
                 Log::info("Orbbec", "First raw pair - color_idx=" + std::to_string(rawColor->index())
                          + " depth_idx=" + std::to_string(rawDepth->index())
                          + " color_ts=" + std::to_string(rawColor->timeStampUs())
                          + " depth_ts=" + std::to_string(rawDepth->timeStampUs())
-                         + " delta=" + std::to_string(rawDeltaUs) + " us");
+                         + " delta=" + std::to_string(rawDeltaUs)
+                         + " us host_arrival=" + std::to_string(hostArrivalTimestampUs) + " us");
                 Log::info("Orbbec", "First color frame - device_ts=" + std::to_string(oColorTs)
                          + " idx=" + std::to_string(colorFrame->index())
                          + " us  sys_ts=" + std::to_string(colorFrame->systemTimeStampUs()) + " us");
@@ -621,6 +635,7 @@ void OrbbecProcessor::processingLoop() {
                 frame.rawDepthSystemTimestampUs = rawDepth->systemTimeStampUs();
                 frame.rawColorGlobalTimestampUs = rawColor->globalTimeStampUs();
                 frame.rawDepthGlobalTimestampUs = rawDepth->globalTimeStampUs();
+                frame.hostArrivalTimestampUs = hostArrivalTimestampUs;
                 frame.colorMetadata = colorMeta;
                 frame.depthMetadata = depthMeta;
                 frame.rawColorMetadata = rawColorMeta;
@@ -641,6 +656,12 @@ void OrbbecProcessor::processingLoop() {
                 }
                 frameQueue_.push_back(std::move(frame));
                 newFrameReady_.store(true);
+            }
+            if (twoTriggerDiagnostic_) {
+                diagnosticFramesPublished_++;
+                if (diagnosticFramesPublished_ == 2) {
+                    Log::info("Orbbec", "Two-trigger diagnostic: two framesets published; ignoring subsequent framesets.");
+                }
             }
 
             // ── FPS measurement ────────────────────────────────────────
