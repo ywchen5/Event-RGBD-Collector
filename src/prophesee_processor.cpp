@@ -206,6 +206,7 @@ void PropheseeProcessor::processingLoop() {
                 //    Reject triggers that arrive less than MIN_TRIGGER_INTERVAL_US
                 //    after the last accepted trigger.  This eliminates
                 //    spurious double-triggers (bounce, dual-edge, etc.)
+                // 过滤小于 20ms 的 trigger，避免重复触发
                 if (triggerActive_ &&
                     (currentTrigTs - lastTriggerTs_) < MIN_TRIGGER_INTERVAL_US) {
                     trigRejected_++;
@@ -282,24 +283,24 @@ void PropheseeProcessor::processingLoop() {
                             sliceQueue_.push_back(std::move(slice));
                             newSliceReady_.store(true);
                         }
-                        if (sliceSeq <= 12) {
-                            Log::info("Prophesee", "Slice produced #" + std::to_string(sliceSeq)
-                                      + " trigger_seq=" + std::to_string(acceptedSeq - 1)
-                                      + "->" + std::to_string(acceptedSeq)
-                                      + " start=" + std::to_string(sliceStartTs)
-                                      + " end=" + std::to_string(sliceEndTs)
-                                      + " dt=" + std::to_string(sliceEndTs - sliceStartTs)
-                                      + " us events=" + std::to_string(sliceEventCount));
-                        }
+                        // if (sliceSeq <= 12) {
+                        //     Log::info("Prophesee", "Slice produced #" + std::to_string(sliceSeq)
+                        //               + " trigger_seq=" + std::to_string(acceptedSeq - 1)
+                        //               + "->" + std::to_string(acceptedSeq)
+                        //               + " start=" + std::to_string(sliceStartTs)
+                        //               + " end=" + std::to_string(sliceEndTs)
+                        //               + " dt=" + std::to_string(sliceEndTs - sliceStartTs)
+                        //               + " us events=" + std::to_string(sliceEventCount));
+                        // }
                     } else {
-                        if (acceptedSeq <= 12) {
-                            Log::info("Prophesee", "Empty slice skipped trigger_seq="
-                                      + std::to_string(acceptedSeq - 1)
-                                      + "->" + std::to_string(acceptedSeq)
-                                      + " start=" + std::to_string(lastTriggerTs_)
-                                      + " end=" + std::to_string(currentTrigTs)
-                                      + " dt=" + std::to_string(currentTrigTs - lastTriggerTs_) + " us");
-                        }
+                        // if (acceptedSeq <= 12) {
+                        //     Log::info("Prophesee", "Empty slice skipped trigger_seq="
+                        //               + std::to_string(acceptedSeq - 1)
+                        //               + "->" + std::to_string(acceptedSeq)
+                        //               + " start=" + std::to_string(lastTriggerTs_)
+                        //               + " end=" + std::to_string(currentTrigTs)
+                        //               + " dt=" + std::to_string(currentTrigTs - lastTriggerTs_) + " us");
+                        // }
                     }
 
                     lastTriggerTs_ = currentTrigTs;

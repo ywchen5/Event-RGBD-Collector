@@ -9,6 +9,17 @@
 
 namespace {
 constexpr double PI = 3.14159265358979323846;
+
+uint64_t positiveAdvance(uint64_t current, uint64_t previous) {
+    return current > previous ? current - previous : 0;
+}
+
+uint64_t estimateFramePeriods(int64_t timestampAdvanceUs,
+                              int64_t frameIntervalUs) {
+    if (timestampAdvanceUs <= 0) return 0;
+    return static_cast<uint64_t>(
+        (timestampAdvanceUs + frameIntervalUs / 2) / frameIntervalUs);
+}
 }
 
 // ============================================================================
@@ -100,11 +111,11 @@ void SyncProcessor::setCallback(PairCallback cb) {
 //  At startup the two devices power up at different times.  One may have
 //  accumulated many frames before the other delivers its first.  We
 //  cannot compare raw timestamps across device clocks (they are in
-//  completely different domains 鈥?e.g. Orbbec ~45 billion us vs
+//  completely different domains e.g. Orbbec ~45 billion us vs
 //  Prophesee ~16 million us).
 //
 //  Strategy:
-//    1. Wait until both buffers have 鈮?MIN_BOOTSTRAP_SAMPLES entries,
+//    1. Wait until both buffers have MIN_BOOTSTRAP_SAMPLES entries,
 //       which proves both devices are actively streaming.
 //    2. In this diagnostic branch, keep startup buffers intact.
 //    3. Initialise deltaOrbToEvs_ from the first available pair.
@@ -212,7 +223,7 @@ void SyncProcessor::syncLoop() {
     while (!stopRequested_.load()) {
         bool hasData = false;
 
-        // 鈹€鈹€ 1. Drain Orbbec queue into local deque 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+        // 1. Drain Orbbec queue into local deque
         {
             OrbbecFrameData tmp;
             while (orbbec_.popFrame(tmp)) {
@@ -271,7 +282,7 @@ void SyncProcessor::syncLoop() {
             }
         }
 
-        // 鈹€鈹€ 2. Drain Prophesee queue into local deque 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+        // 2. Drain Prophesee queue into local deque
         {
             EventSliceData tmp;
             while (prophesee_.popSlice(tmp)) {
@@ -286,14 +297,14 @@ void SyncProcessor::syncLoop() {
             }
         }
 
-        // 鈹€鈹€ 2.5  Bootstrap: wait for enough data, then align 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+        // 2.5  Bootstrap: wait for enough data, then align
         if (!aligned_) {
             if (!bootstrapAlignment()) {
-                // Not ready yet 鈥?log status occasionally
+                // Not ready yet log status occasionally
                 auto now = std::chrono::steady_clock::now();
                 double elapsed = std::chrono::duration<double>(now - lastMonitor).count();
                 if (elapsed >= MONITOR_INTERVAL_SEC) {
-                    Log::info("Sync", "Waiting for bootstrap鈥? OrbBuf:" + std::to_string(orbBuf_.size())
+                    Log::info("Sync", "Waiting for bootstrap OrbBuf:" + std::to_string(orbBuf_.size())
                              + "  EvsBuf:" + std::to_string(evsBuf_.size()));
                     lastMonitor = now;
                 }
@@ -303,48 +314,107 @@ void SyncProcessor::syncLoop() {
                 }
                 continue;   // skip pairing until aligned
             }
-            // Bootstrap just succeeded 鈥?fall through to pairing
+            // Bootstrap just succeeded fall through to pairing
         }
 
-        // 鈹€鈹€ 3. Nearest-timestamp pairing 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+        // 3. Runtime pairing with continuity and residual validation
         //
-        //    The event camera produces N trigger slices per Orbbec
-        //    frame (N >= 1, typically 2 at 60 Hz triggers vs 30 fps).
-        //    For each Orbbec frame, find the event slice with the
-        //    closest mapped timestamp, pair them, discard extras.
-        //    No REALIGN / RE-BOOTSTRAP needed.
+        //    The front items are the oldest unmatched data on each side.
+        //    A residual outside half a frame identifies the stale side:
+        //      event << mapped RGB: discard the old event slice
+        //      event >> mapped RGB: discard the old Orbbec frame
+        //    Such a candidate is never emitted and never updates the EMA.
         //
         while (!orbBuf_.empty() && !evsBuf_.empty()) {
 
-            int64_t orbTs       = static_cast<int64_t>(orbBuf_.front().colorTimestampUs);
-            int64_t pairDeltaOrbToEvs = deltaOrbToEvs_;
-            int64_t mappedOrbTs = orbTs + pairDeltaOrbToEvs;
+            const auto &orbCandidate = orbBuf_.front();
+            const auto &evsCandidate = evsBuf_.front();
+            const int64_t orbTs = static_cast<int64_t>(orbCandidate.colorTimestampUs);
+            const int64_t pairDeltaOrbToEvs = deltaOrbToEvs_;
+            const int64_t mappedOrbTs = orbTs + pairDeltaOrbToEvs;
+            const int64_t candidateResidual = evsCandidate.startTs - mappedOrbTs;
 
-            // --- Find closest event slice ------------------------------------
-            size_t  bestIdx  = 0;
-            int64_t bestDiff = std::abs(evsBuf_[0].startTs - mappedOrbTs);
+            uint64_t orbRawAdvance = 1;
+            uint64_t orbProducedAdvance = 1;
+            uint64_t orbTimestampPeriods = 1;
+            uint64_t eventSliceAdvance = 1;
+            uint64_t eventTriggerAdvance = 1;
+            uint64_t eventTimestampPeriods = 1;
 
-            for (size_t i = 1; i < evsBuf_.size(); ++i) {
-                int64_t diff = std::abs(evsBuf_[i].startTs - mappedOrbTs);
-                if (diff < bestDiff) {
-                    bestDiff = diff;
-                    bestIdx  = i;
-                } else {
-                    break;   // timestamps are monotonic
+            if (haveLastAcceptedPair_) {
+                orbRawAdvance = positiveAdvance(
+                    orbCandidate.rawColorFrameIndex, lastRawColorFrameIndex_);
+                orbProducedAdvance = positiveAdvance(
+                    orbCandidate.producedSeq, lastOrbProducedSeq_);
+                orbTimestampPeriods = estimateFramePeriods(
+                    orbTs - lastOrbTimestampUs_, FRAME_INTERVAL_US);
+                eventSliceAdvance = positiveAdvance(
+                    evsCandidate.sliceSeq, lastEventSliceSeq_);
+                eventTriggerAdvance = positiveAdvance(
+                    evsCandidate.triggerStartSeq, lastEventTriggerStartSeq_);
+                eventTimestampPeriods = estimateFramePeriods(
+                    evsCandidate.startTs - lastEventStartTimestampUs_,
+                    FRAME_INTERVAL_US);
+            }
+
+            // The hardware-facing index/timestamp evidence catches gaps that
+            // application-local sequence counters alone cannot represent.
+            const uint64_t orbLogicalAdvance = std::max(
+                {orbRawAdvance, orbProducedAdvance, orbTimestampPeriods});
+            const uint64_t eventLogicalAdvance = std::max(
+                {eventSliceAdvance, eventTriggerAdvance, eventTimestampPeriods});
+
+            bool dropOrb = false;
+            bool dropEvent = false;
+            const char *rejectReason = nullptr;
+
+            if (candidateResidual > MATCH_TOLERANCE_US) {
+                dropOrb = true;
+                rejectReason = "event-ahead";
+            } else if (candidateResidual < -MATCH_TOLERANCE_US) {
+                dropEvent = true;
+                rejectReason = "orbbec-ahead";
+            } else if (haveLastAcceptedPair_ &&
+                       orbLogicalAdvance < eventLogicalAdvance) {
+                dropOrb = true;
+                rejectReason = "event-continuity-ahead";
+            } else if (haveLastAcceptedPair_ &&
+                       eventLogicalAdvance < orbLogicalAdvance) {
+                dropEvent = true;
+                rejectReason = "orbbec-continuity-ahead";
+            }
+
+            if (dropOrb || dropEvent) {
+                ++phaseRejectCount_;
+                recoveryPairsRemaining_ = RECOVERY_STABLE_PAIRS;
+
+                ++mismatchLogCount_;
+                if (mismatchLogCount_ <= 20 || mismatchLogCount_ % 100 == 0) {
+                    Log::warn("Sync", "Rejected candidate #" +
+                              std::to_string(phaseRejectCount_) +
+                              " reason=" + rejectReason +
+                              " action=" + (dropOrb ? "drop-orbbec" : "drop-event") +
+                              " residual=" + std::to_string(candidateResidual) + " us" +
+                              " orb(raw/produced/ts)=" +
+                              std::to_string(orbRawAdvance) + "/" +
+                              std::to_string(orbProducedAdvance) + "/" +
+                              std::to_string(orbTimestampPeriods) +
+                              " event(slice/trigger/ts)=" +
+                              std::to_string(eventSliceAdvance) + "/" +
+                              std::to_string(eventTriggerAdvance) + "/" +
+                              std::to_string(eventTimestampPeriods));
                 }
-            }
 
-            // If the best candidate is the very last entry AND still
-            // in the future, wait for more slices before committing.
-            if (bestIdx == evsBuf_.size() - 1 &&
-                evsBuf_[bestIdx].startTs > mappedOrbTs + FRAME_INTERVAL_US) {
-                break;
-            }
-
-            // Discard earlier event slices (extras from N:1 ratio)
-            for (size_t i = 0; i < bestIdx; ++i) {
-                evsBuf_.pop_front();
-                evsDropCount_++;
+                if (dropOrb) {
+                    orbBuf_.pop_front();
+                    ++orbDropCount_;
+                    ++phaseOrbDropCount_;
+                } else {
+                    evsBuf_.pop_front();
+                    ++evsDropCount_;
+                    ++phaseEvsDropCount_;
+                }
+                continue;
             }
 
             // Pop matched pair
@@ -354,8 +424,26 @@ void SyncProcessor::syncLoop() {
             int64_t evsTs     = evsData.startTs;
             int64_t clockDiff = evsTs - mappedOrbTs;
 
-            // EMA drift tracking
-            deltaOrbToEvs_ += static_cast<int64_t>(clockDiff * DRIFT_ALPHA);
+            // EMA drift tracking is deliberately stricter than the pairing
+            // gate.  It resumes only after a stable recovery window.
+            const bool singleStepContinuous =
+                !haveLastAcceptedPair_ ||
+                (orbLogicalAdvance == 1 && eventLogicalAdvance == 1);
+            const bool recovering = recoveryPairsRemaining_ > 0;
+            if (recovering) {
+                --recoveryPairsRemaining_;
+            }
+
+            if (haveLastAcceptedPair_ && singleStepContinuous && !recovering &&
+                std::abs(clockDiff) <= DRIFT_SAMPLE_LIMIT_US) {
+                int64_t update = static_cast<int64_t>(clockDiff * DRIFT_ALPHA);
+                update = std::clamp(update,
+                                    -MAX_DRIFT_UPDATE_US,
+                                    MAX_DRIFT_UPDATE_US);
+                deltaOrbToEvs_ += update;
+            } else if (haveLastAcceptedPair_) {
+                ++driftRejectCount_;
+            }
             diffSamples_.push_back(std::abs(clockDiff));
 
             // Build synchronised pair
@@ -383,10 +471,19 @@ void SyncProcessor::syncLoop() {
                           + " event_start=" + std::to_string(pair.events.startTs)
                           + " event_end=" + std::to_string(pair.events.endTs)
                           + " events=" + std::to_string(pair.events.events.size())
-                          + " best_idx=" + std::to_string(bestIdx)
+                          + " orb_advance=" + std::to_string(orbLogicalAdvance)
+                          + " event_advance=" + std::to_string(eventLogicalAdvance)
                           + " applied_rgb_offset=" + std::to_string(pair.appliedRgbFrameOffset)
                           + " clock_diff=" + std::to_string(clockDiff) + " us");
             }
+
+            haveLastAcceptedPair_ = true;
+            lastRawColorFrameIndex_ = pair.orbbec.rawColorFrameIndex;
+            lastOrbProducedSeq_ = pair.orbbec.producedSeq;
+            lastEventSliceSeq_ = pair.events.sliceSeq;
+            lastEventTriggerStartSeq_ = pair.events.triggerStartSeq;
+            lastOrbTimestampUs_ = static_cast<int64_t>(pair.orbbec.colorTimestampUs);
+            lastEventStartTimestampUs_ = pair.events.startTs;
 
             pairCount_++;
             totalPairCount_++;
@@ -488,10 +585,15 @@ void SyncProcessor::syncLoop() {
             blk.kv("Drift", std::to_string(drift) + " us");
             blk.kvf("AvgClockDiff", avgDiff, 1, " us");
             blk.kvf("MaxClockDiff", maxDiff, 1, " us");
+            blk.kv("Recovery pairs left", recoveryPairsRemaining_);
+            blk.kv("Rejected drift samples", driftRejectCount_);
             blk.sep();
             blk.section("Drops");
             blk.kv("OrbDrop", orbDropCount_);
             blk.kv("EvsSkip", evsDropCount_);
+            blk.kv("Phase OrbDrop", phaseOrbDropCount_);
+            blk.kv("Phase EvsDrop", phaseEvsDropCount_);
+            blk.kv("Phase rejects", phaseRejectCount_);
             blk.kv("PairQueueDrop", pairQueueDropCount_.load());
 
             if (orbBuf_.size() > MAX_LEAD || evsBuf_.size() > MAX_LEAD) {
