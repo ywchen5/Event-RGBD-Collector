@@ -27,8 +27,8 @@ class CompType;
  *                000001.h5           with attrs start_ts, end_ts
  *                …
  *            frame/
- *                000000_rgb.jpg   – JPEG quality 95
- *                000000_depth.png – 16-bit PNG
+ *                000000_rgb.jpg   – native MJPG or JPEG quality 95 fallback
+ *                000000_depth.png – lossless 16-bit PNG
  *                000001_rgb.jpg
  *                000001_depth.png
  *                …
@@ -111,6 +111,22 @@ private:
         bool success = false;
     };
 
+    struct ImageWriteSample {
+        uint64_t rgbInputBytes = 0;
+        uint64_t rgbFileBytes = 0;
+        uint64_t depthFileBytes = 0;
+        uint64_t rgbValidateUs = 0;
+        uint64_t rgbConvertUs = 0;
+        uint64_t rgbWriteUs = 0;
+        uint64_t depthWriteUs = 0;
+        uint64_t metadataWriteUs = 0;
+        uint64_t totalUs = 0;
+        bool rgbSuccess = false;
+        bool depthSuccess = false;
+        bool mjpgDirect = false;
+        bool mjpgFallback = false;
+    };
+
     // ── One sequential HDF5 writer ─────────────────────────────────────
     void hdf5WorkerLoop();
     Hdf5WriteSample writeEventHdf5(const WriteTask &task,
@@ -119,7 +135,7 @@ private:
 
     // ── Image writer pool (fully parallel) ─────────────────────────────
     void imageWorkerLoop();
-    void writeImages(const WriteTask &task);
+    ImageWriteSample writeImages(const WriteTask &task);
 
     // Session paths
     std::filesystem::path outputRoot_;
@@ -153,6 +169,10 @@ private:
     std::atomic<uint64_t> hdf5Written_{0};
     std::atomic<uint64_t> hdf5Errors_{0};
     std::atomic<uint64_t> imageWritten_{0};
+    std::atomic<uint64_t> imageErrors_{0};
+    std::atomic<uint64_t> mjpgDirectWritten_{0};
+    std::atomic<uint64_t> mjpgFallbackWritten_{0};
+    std::atomic<uint64_t> mjpgInvalidFrames_{0};
     std::atomic<uint64_t> hdf5CountDrops_{0};
     std::atomic<uint64_t> hdf5ByteDrops_{0};
     std::atomic<uint64_t> imageCountDrops_{0};
@@ -170,7 +190,16 @@ private:
     std::mutex statsMutex_;
     std::mutex statsLogMutex_;
     std::vector<Hdf5WriteSample> pendingHdf5Samples_;
+    std::vector<ImageWriteSample> pendingImageSamples_;
     std::chrono::steady_clock::time_point lastStatsTime_;
+
+    enum class MjpgDirectState : uint8_t {
+        Unverified,
+        Enabled,
+        Disabled
+    };
+    std::atomic<MjpgDirectState> mjpgDirectState_{MjpgDirectState::Unverified};
+    std::mutex mjpgValidationMutex_;
 
     // Protect concurrent append to frame/images.txt
     std::mutex imagesTxtMutex_;
@@ -181,6 +210,11 @@ private:
 
     static uint64_t retainedEventBytes(const EventSliceData &events);
     static uint64_t retainedImageBytes(const OrbbecFrameData &orbbec);
+    static size_t jpegPayloadSize(const std::vector<uint8_t> &data);
+    static bool hasJpegMarker(const uint8_t *data, size_t size, uint8_t marker);
+    bool ensureMjpgDirectValidated(const OrbbecFrameData &orbbec,
+                                   size_t payloadSize,
+                                   uint64_t &validationUs);
     static const char *storageModeName(Hdf5StorageMode mode);
     static const char *enqueueResultName(EnqueueResult result);
 

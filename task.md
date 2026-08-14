@@ -260,8 +260,11 @@ data813 已证明 Recorder 在 event backlog 前已经无法维持输入速率�
 - [x] 相机停止后的 backlog flush 达到 contiguous `96 H5/s / 543 MiB/s`、adaptive
   `39 H5/s / 273 MiB/s`，远高于实时阶段，说明活跃相机/Event/图像编码存在资源竞争，
   单纯磁盘顺序带宽不是唯一限制。
-- [ ] 增加 RGB/depth 分阶段写入统计；MJPG 输入优先直接保存原 JPEG bitstream，避免再次
-  decode + JPEG quality 95 re-encode；评估降低 depth PNG 压缩等级以减少实时 CPU 竞争。
+- [x] 增加 `ImagePerf` RGB/depth 分阶段写入统计；仅当 SDK 明确报告 MJPG，且首帧通过
+  SOI/EOI、DQT/DHT、OpenCV 解码和分辨率校验时，直接保存原 JPEG bitstream；否则自动
+  回退 decode + JPEG quality 95 re-encode。Depth 改为无损 PNG compression level 1。
+- [ ] 实拍验证 MJPG 直存：启动日志出现 `MJPG direct-save enabled`，`ImagePerf` 中
+  fallback/errors 为 0，随机抽查 JPEG 可解码且分辨率正确，并确认 RGB/depth/CSV 数量一致。
 - [ ] 给 Event callback/slicer 更高线程优先级，给 HDF5/image writer 更低优先级，验证过载时
   优先保住完整 event；Recorder 不足时应丢完整 pair，而不是先产生 incomplete slice。
 - [ ] 使用相同 16 Hz 条件验证分片/连续 HDF5 是否能把单 pair 等效耗时降到 `<33.3 ms`。

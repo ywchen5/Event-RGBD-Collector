@@ -12,6 +12,7 @@
 // OpenCV for image writing
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
 
 // HDF5 C++ API
 #include <H5Cpp.h>
@@ -97,6 +98,10 @@ void DataRecorder::start() {
     hdf5Written_.store(0);
     hdf5Errors_.store(0);
     imageWritten_.store(0);
+    imageErrors_.store(0);
+    mjpgDirectWritten_.store(0);
+    mjpgFallbackWritten_.store(0);
+    mjpgInvalidFrames_.store(0);
     hdf5CountDrops_.store(0);
     hdf5ByteDrops_.store(0);
     imageCountDrops_.store(0);
@@ -110,7 +115,9 @@ void DataRecorder::start() {
     {
         std::lock_guard<std::mutex> lk(statsMutex_);
         pendingHdf5Samples_.clear();
+        pendingImageSamples_.clear();
     }
+    mjpgDirectState_.store(MjpgDirectState::Unverified);
     lastDropWarnTime_ = std::chrono::steady_clock::now();
     lastStatsTime_ = lastDropWarnTime_;
 
@@ -155,6 +162,10 @@ void DataRecorder::stop() {
              + " HDF5-written=" + std::to_string(hdf5Written_.load())
              + " Image-written=" + std::to_string(imageWritten_.load())
              + " HDF5-errors=" + std::to_string(hdf5Errors_.load())
+             + " Image-errors=" + std::to_string(imageErrors_.load())
+             + " MJPG-direct=" + std::to_string(mjpgDirectWritten_.load())
+             + " MJPG-fallback=" + std::to_string(mjpgFallbackWritten_.load())
+             + " MJPG-invalid=" + std::to_string(mjpgInvalidFrames_.load())
              + " Pair-drops=" + std::to_string(pairDrops_.load())
              + " {h5_count=" + std::to_string(hdf5CountDrops_.load())
              + ", h5_bytes=" + std::to_string(hdf5ByteDrops_.load())
@@ -195,6 +206,84 @@ uint64_t DataRecorder::retainedImageBytes(const OrbbecFrameData &orbbec) {
          + static_cast<uint64_t>(orbbec.depthData.capacity()) * sizeof(uint16_t);
 }
 
+size_t DataRecorder::jpegPayloadSize(const std::vector<uint8_t> &data) {
+    if (data.size() < 4 || data[0] != 0xFF || data[1] != 0xD8) return 0;
+
+    // Orbbec notes that MJPG frames may contain a few alignment bytes after
+    // EOI. Search a conservative tail window and write only through FF D9.
+    const size_t searchBegin = data.size() > 1024 ? data.size() - 1024 : 2;
+    for (size_t i = data.size() - 1; i > searchBegin; --i) {
+        if (data[i - 1] == 0xFF && data[i] == 0xD9) return i + 1;
+    }
+    return 0;
+}
+
+bool DataRecorder::hasJpegMarker(const uint8_t *data, size_t size, uint8_t marker) {
+    if (!data || size < 4) return false;
+    for (size_t i = 2; i + 1 < size; ++i) {
+        if (data[i] != 0xFF) continue;
+        const uint8_t code = data[i + 1];
+        if (code == marker) return true;
+        // Quantization and Huffman tables must precede scan data. Do not scan
+        // compressed entropy bytes for marker-like sequences.
+        if (code == 0xDA) return false;
+    }
+    return false;
+}
+
+bool DataRecorder::ensureMjpgDirectValidated(const OrbbecFrameData &orbbec,
+                                             size_t payloadSize,
+                                             uint64_t &validationUs) {
+    MjpgDirectState state = mjpgDirectState_.load(std::memory_order_acquire);
+    if (state == MjpgDirectState::Enabled) return true;
+    if (state == MjpgDirectState::Disabled) return false;
+
+    std::lock_guard<std::mutex> lk(mjpgValidationMutex_);
+    state = mjpgDirectState_.load(std::memory_order_relaxed);
+    if (state == MjpgDirectState::Enabled) return true;
+    if (state == MjpgDirectState::Disabled) return false;
+
+    const auto validationStart = std::chrono::steady_clock::now();
+    bool valid = payloadSize > 0;
+    std::string reason;
+    if (!valid) {
+        reason = "missing SOI/EOI";
+    } else if (!hasJpegMarker(orbbec.colorData.data(), payloadSize, 0xDB)) {
+        valid = false;
+        reason = "missing DQT marker";
+    } else if (!hasJpegMarker(orbbec.colorData.data(), payloadSize, 0xC4)) {
+        valid = false;
+        reason = "missing DHT marker";
+    }
+
+    cv::Mat decoded;
+    if (valid) {
+        cv::Mat encoded(1, static_cast<int>(payloadSize), CV_8UC1,
+                        const_cast<uint8_t *>(orbbec.colorData.data()));
+        decoded = cv::imdecode(encoded, cv::IMREAD_COLOR);
+        if (decoded.empty() ||
+            decoded.cols != static_cast<int>(orbbec.colorWidth) ||
+            decoded.rows != static_cast<int>(orbbec.colorHeight)) {
+            valid = false;
+            reason = "first-frame decode or dimension check failed";
+        }
+    }
+    validationUs += elapsedUs(validationStart, std::chrono::steady_clock::now());
+
+    if (valid) {
+        mjpgDirectState_.store(MjpgDirectState::Enabled, std::memory_order_release);
+        Log::info("Recorder", "MJPG direct-save enabled after JPEG marker and "
+                  "decode validation (" + std::to_string(orbbec.colorWidth) + "x"
+                  + std::to_string(orbbec.colorHeight) + ", payload="
+                  + std::to_string(payloadSize) + " bytes).");
+    } else {
+        mjpgDirectState_.store(MjpgDirectState::Disabled, std::memory_order_release);
+        Log::warn("Recorder", "MJPG direct-save disabled: " + reason
+                  + ". Falling back to decode + JPEG encode.");
+    }
+    return valid;
+}
+
 const char *DataRecorder::storageModeName(Hdf5StorageMode mode) {
     return mode == Hdf5StorageMode::Adaptive ? "adaptive" : "contiguous";
 }
@@ -221,9 +310,11 @@ void DataRecorder::maybeLogStats(bool force) {
     lastStatsTime_ = now;
 
     std::vector<Hdf5WriteSample> samples;
+    std::vector<ImageWriteSample> imageSamples;
     {
         std::lock_guard<std::mutex> lk(statsMutex_);
         samples.swap(pendingHdf5Samples_);
+        imageSamples.swap(pendingImageSamples_);
     }
 
     uint64_t events = 0;
@@ -300,6 +391,71 @@ void DataRecorder::maybeLogStats(bool force) {
         << " drops=" << pairDrops_.load()
         << " errors=" << hdf5Errors_.load();
     Log::info("RecorderPerf", oss.str());
+
+    uint64_t rgbBytes = 0;
+    uint64_t depthBytes = 0;
+    uint64_t rgbValidateUs = 0;
+    uint64_t rgbConvertUs = 0;
+    uint64_t rgbWriteUs = 0;
+    uint64_t depthWriteUs = 0;
+    uint64_t metadataWriteUs = 0;
+    uint64_t directCount = 0;
+    uint64_t fallbackCount = 0;
+    uint64_t windowErrors = 0;
+    std::vector<uint64_t> imageLatencies;
+    imageLatencies.reserve(imageSamples.size());
+    for (const auto &sample : imageSamples) {
+        rgbBytes += sample.rgbFileBytes;
+        depthBytes += sample.depthFileBytes;
+        rgbValidateUs += sample.rgbValidateUs;
+        rgbConvertUs += sample.rgbConvertUs;
+        rgbWriteUs += sample.rgbWriteUs;
+        depthWriteUs += sample.depthWriteUs;
+        metadataWriteUs += sample.metadataWriteUs;
+        directCount += sample.mjpgDirect ? 1 : 0;
+        fallbackCount += sample.mjpgFallback ? 1 : 0;
+        windowErrors += (!sample.rgbSuccess || !sample.depthSuccess) ? 1 : 0;
+        imageLatencies.push_back(sample.totalUs);
+    }
+    std::sort(imageLatencies.begin(), imageLatencies.end());
+    const auto imagePercentileMs = [&imageLatencies](double q) {
+        if (imageLatencies.empty()) return 0.0;
+        const size_t idx = static_cast<size_t>((imageLatencies.size() - 1) * q);
+        return imageLatencies[idx] / 1000.0;
+    };
+    const double imageCount = static_cast<double>(imageSamples.size());
+
+    std::ostringstream imageOss;
+    imageOss << std::fixed << std::setprecision(2)
+             << "window=" << windowSec << "s"
+             << " tasks=" << imageSamples.size() << " ("
+             << imageSamples.size() / windowSec << "/s)"
+             << " mjpg_direct/fallback=" << directCount << "/" << fallbackCount
+             << " disk_rgb/depth=" << rgbBytes / windowSec / (1024.0 * 1024.0)
+             << "/" << depthBytes / windowSec / (1024.0 * 1024.0) << " MiB/s"
+             << " latency_ms(avg/p95/p99/max)=";
+    if (imageCount > 0) {
+        const uint64_t totalLatency = std::accumulate(
+            imageLatencies.begin(), imageLatencies.end(), uint64_t{0});
+        imageOss << totalLatency / imageCount / 1000.0 << "/"
+                 << imagePercentileMs(0.95) << "/" << imagePercentileMs(0.99)
+                 << "/" << imageLatencies.back() / 1000.0;
+    } else {
+        imageOss << "0/0/0/0";
+    }
+    imageOss << " phases_ms(validate/convert/rgb_write/depth/meta)=";
+    if (imageCount > 0) {
+        imageOss << rgbValidateUs / imageCount / 1000.0 << "/"
+                 << rgbConvertUs / imageCount / 1000.0 << "/"
+                 << rgbWriteUs / imageCount / 1000.0 << "/"
+                 << depthWriteUs / imageCount / 1000.0 << "/"
+                 << metadataWriteUs / imageCount / 1000.0;
+    } else {
+        imageOss << "0/0/0/0/0";
+    }
+    imageOss << " window_errors=" << windowErrors
+             << " total_errors=" << imageErrors_.load();
+    Log::info("ImagePerf", imageOss.str());
 }
 
 // ============================================================================
@@ -477,7 +633,16 @@ void DataRecorder::imageWorkerLoop() {
             imageQueueBytes_ -= task.retainedImageBytes;
         }
 
-        writeImages(task);
+        ImageWriteSample sample = writeImages(task);
+        if (!sample.rgbSuccess || !sample.depthSuccess) {
+            imageErrors_.fetch_add(1);
+        }
+        if (sample.mjpgDirect) mjpgDirectWritten_.fetch_add(1);
+        if (sample.mjpgFallback) mjpgFallbackWritten_.fetch_add(1);
+        {
+            std::lock_guard<std::mutex> lk(statsMutex_);
+            pendingImageSamples_.push_back(sample);
+        }
         imageWritten_.fetch_add(1);
     }
 }
@@ -583,7 +748,9 @@ DataRecorder::Hdf5WriteSample DataRecorder::writeEventHdf5(
 //  Image writing (RGB JPEG + Depth PNG) – no mutex needed
 // ============================================================================
 
-void DataRecorder::writeImages(const WriteTask &task) {
+DataRecorder::ImageWriteSample DataRecorder::writeImages(const WriteTask &task) {
+    ImageWriteSample sample;
+    const auto totalStart = std::chrono::steady_clock::now();
     std::ostringstream oss;
     oss << std::setfill('0') << std::setw(6) << task.idx;
     std::string idxStr = oss.str();
@@ -598,30 +765,129 @@ void DataRecorder::writeImages(const WriteTask &task) {
     try {
         if (!task.orbbec.colorData.empty() &&
             task.orbbec.colorWidth > 0 && task.orbbec.colorHeight > 0) {
-
-            size_t rawBgrSize = static_cast<size_t>(task.orbbec.colorWidth)
-                              * task.orbbec.colorHeight * 3;
-
+            sample.rgbInputBytes = task.orbbec.colorData.size();
+            const std::string jpgPath =
+                (frameDir_ / (idxStr + "_rgb.jpg")).string();
             cv::Mat rgb;
-            if (task.orbbec.colorData.size() < rawBgrSize) {
-                // Compressed MJPG → decode first
-                cv::Mat jpgBuf(1, static_cast<int>(task.orbbec.colorData.size()),
-                               CV_8UC1,
-                               const_cast<uint8_t *>(task.orbbec.colorData.data()));
-                rgb = cv::imdecode(jpgBuf, cv::IMREAD_COLOR);
+            bool encodeToJpeg = false;
+
+            if (task.orbbec.colorFormat == OB_FORMAT_MJPG) {
+                const size_t payloadSize = jpegPayloadSize(task.orbbec.colorData);
+                // Check the cheap standalone-JPEG conditions for every frame.
+                // The full decode/dimension validation is intentionally only
+                // performed once per session so the hot path stays cheap.
+                const bool standaloneMarkers = payloadSize > 0
+                    && hasJpegMarker(task.orbbec.colorData.data(), payloadSize, 0xDB)
+                    && hasJpegMarker(task.orbbec.colorData.data(), payloadSize, 0xC4);
+                const bool directValidated = ensureMjpgDirectValidated(
+                    task.orbbec, payloadSize, sample.rgbValidateUs);
+                if (directValidated && standaloneMarkers) {
+                    const auto writeStart = std::chrono::steady_clock::now();
+                    std::ofstream ofs(jpgPath, std::ios::binary | std::ios::trunc);
+                    if (ofs) {
+                        ofs.write(reinterpret_cast<const char *>(task.orbbec.colorData.data()),
+                                  static_cast<std::streamsize>(payloadSize));
+                        ofs.close();
+                    }
+                    sample.rgbWriteUs += elapsedUs(
+                        writeStart, std::chrono::steady_clock::now());
+                    if (ofs.good()) {
+                        wroteRgb = true;
+                        writtenRgbPath = jpgPath;
+                        sample.mjpgDirect = true;
+                        sample.rgbFileBytes = payloadSize;
+                    } else {
+                        Log::error("Recorder", "Direct MJPG write failed for " + idxStr);
+                    }
+                } else {
+                    sample.mjpgFallback = true;
+                    if (directValidated && !standaloneMarkers) {
+                        const uint64_t invalid = mjpgInvalidFrames_.fetch_add(1) + 1;
+                        if (invalid == 1 || invalid % 100 == 0) {
+                            Log::warn("Recorder", "MJPG frame is not a standalone JPEG for " + idxStr
+                                      + "; using decode + encode fallback. Invalid="
+                                      + std::to_string(invalid));
+                        }
+                    }
+                    const size_t decodeSize = payloadSize > 0
+                        ? payloadSize : task.orbbec.colorData.size();
+                    const auto convertStart = std::chrono::steady_clock::now();
+                    cv::Mat jpgBuf(1, static_cast<int>(decodeSize), CV_8UC1,
+                                   const_cast<uint8_t *>(task.orbbec.colorData.data()));
+                    rgb = cv::imdecode(jpgBuf, cv::IMREAD_COLOR);
+                    sample.rgbConvertUs += elapsedUs(
+                        convertStart, std::chrono::steady_clock::now());
+                    encodeToJpeg = true;
+                }
+            } else if (task.orbbec.colorFormat == OB_FORMAT_BGR) {
+                const size_t required = static_cast<size_t>(task.orbbec.colorWidth)
+                                      * task.orbbec.colorHeight * 3;
+                if (task.orbbec.colorData.size() >= required) {
+                    rgb = cv::Mat(task.orbbec.colorHeight, task.orbbec.colorWidth,
+                                  CV_8UC3,
+                                  const_cast<uint8_t *>(task.orbbec.colorData.data()));
+                    encodeToJpeg = true;
+                }
+            } else if (task.orbbec.colorFormat == OB_FORMAT_RGB) {
+                const size_t required = static_cast<size_t>(task.orbbec.colorWidth)
+                                      * task.orbbec.colorHeight * 3;
+                if (task.orbbec.colorData.size() >= required) {
+                    const auto convertStart = std::chrono::steady_clock::now();
+                    cv::Mat source(task.orbbec.colorHeight, task.orbbec.colorWidth,
+                                   CV_8UC3,
+                                   const_cast<uint8_t *>(task.orbbec.colorData.data()));
+                    cv::cvtColor(source, rgb, cv::COLOR_RGB2BGR);
+                    sample.rgbConvertUs += elapsedUs(
+                        convertStart, std::chrono::steady_clock::now());
+                    encodeToJpeg = true;
+                }
+            } else if (task.orbbec.colorFormat == OB_FORMAT_YUYV ||
+                       task.orbbec.colorFormat == OB_FORMAT_UYVY) {
+                const size_t required = static_cast<size_t>(task.orbbec.colorWidth)
+                                      * task.orbbec.colorHeight * 2;
+                if (task.orbbec.colorData.size() >= required) {
+                    const auto convertStart = std::chrono::steady_clock::now();
+                    cv::Mat source(task.orbbec.colorHeight, task.orbbec.colorWidth,
+                                   CV_8UC2,
+                                   const_cast<uint8_t *>(task.orbbec.colorData.data()));
+                    const int conversion = task.orbbec.colorFormat == OB_FORMAT_YUYV
+                        ? cv::COLOR_YUV2BGR_YUY2 : cv::COLOR_YUV2BGR_UYVY;
+                    cv::cvtColor(source, rgb, conversion);
+                    sample.rgbConvertUs += elapsedUs(
+                        convertStart, std::chrono::steady_clock::now());
+                    encodeToJpeg = true;
+                }
+            } else if (task.orbbec.colorFormat == OB_FORMAT_NV12) {
+                const size_t required = static_cast<size_t>(task.orbbec.colorWidth)
+                                      * task.orbbec.colorHeight * 3 / 2;
+                if (task.orbbec.colorData.size() >= required) {
+                    const auto convertStart = std::chrono::steady_clock::now();
+                    cv::Mat source(task.orbbec.colorHeight * 3 / 2,
+                                   task.orbbec.colorWidth, CV_8UC1,
+                                   const_cast<uint8_t *>(task.orbbec.colorData.data()));
+                    cv::cvtColor(source, rgb, cv::COLOR_YUV2BGR_NV12);
+                    sample.rgbConvertUs += elapsedUs(
+                        convertStart, std::chrono::steady_clock::now());
+                    encodeToJpeg = true;
+                }
             } else {
-                rgb = cv::Mat(task.orbbec.colorHeight, task.orbbec.colorWidth,
-                              CV_8UC3,
-                              const_cast<uint8_t *>(task.orbbec.colorData.data()));
+                Log::error("Recorder", "Unsupported color format "
+                           + std::to_string(static_cast<int>(task.orbbec.colorFormat))
+                           + " for " + idxStr);
             }
 
-            if (!rgb.empty()) {
-                std::string jpgPath = (frameDir_ / (idxStr + "_rgb.jpg")).string();
-                std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, 95};
-                cv::imwrite(jpgPath, rgb, params);
-                wroteRgb = true;
-                writtenRgbPath = jpgPath;
+            if (encodeToJpeg && !rgb.empty()) {
+                const auto writeStart = std::chrono::steady_clock::now();
+                const std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, 95};
+                wroteRgb = cv::imwrite(jpgPath, rgb, params);
+                sample.rgbWriteUs += elapsedUs(
+                    writeStart, std::chrono::steady_clock::now());
+                if (wroteRgb) {
+                    writtenRgbPath = jpgPath;
+                    sample.rgbFileBytes = std::filesystem::file_size(jpgPath);
+                }
             }
+            sample.rgbSuccess = wroteRgb;
         }
     }
     catch (const std::exception &e) {
@@ -637,14 +903,26 @@ void DataRecorder::writeImages(const WriteTask &task) {
                           CV_16UC1, const_cast<uint16_t *>(task.orbbec.depthData.data()));
 
             std::string pngPath = (frameDir_ / (idxStr + "_depth.png")).string();
-            cv::imwrite(pngPath, depth);
-            wroteDepth = true;
-            writtenDepthPath = pngPath;
+            // PNG compression level 1 is still bit-exact/lossless, while
+            // substantially reducing the CPU spent searching for a smaller
+            // deflate representation compared with OpenCV's default level 3.
+            const std::vector<int> params = {cv::IMWRITE_PNG_COMPRESSION, 1};
+            const auto writeStart = std::chrono::steady_clock::now();
+            wroteDepth = cv::imwrite(pngPath, depth, params);
+            sample.depthWriteUs = elapsedUs(
+                writeStart, std::chrono::steady_clock::now());
+            if (wroteDepth) {
+                writtenDepthPath = pngPath;
+                sample.depthFileBytes = std::filesystem::file_size(pngPath);
+            }
+            sample.depthSuccess = wroteDepth;
         }
     }
     catch (const std::exception &e) {
         Log::error("Recorder", "Depth write error for " + idxStr + ": " + e.what());
     }
+
+    const auto metadataStart = std::chrono::steady_clock::now();
 
     // Append images.txt with the actual Orbbec timestamps for each image.
     // A still image has one SDK timestamp rather than an interval, so the
@@ -739,4 +1017,9 @@ void DataRecorder::writeImages(const WriteTask &task) {
     catch (const std::exception &e) {
         Log::error("Recorder", "sync_timestamps.csv write error for " + idxStr + ": " + e.what());
     }
+
+    sample.metadataWriteUs = elapsedUs(
+        metadataStart, std::chrono::steady_clock::now());
+    sample.totalUs = elapsedUs(totalStart, std::chrono::steady_clock::now());
+    return sample;
 }
