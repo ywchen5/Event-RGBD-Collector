@@ -7,6 +7,7 @@
 #include <chrono>
 #include <random>
 #include <algorithm>
+#include <numeric>
 
 // OpenCV for image writing
 #include <opencv2/imgcodecs.hpp>
@@ -16,17 +17,32 @@
 #include <H5Cpp.h>
 #include <fstream>
 
-// HDF5 is NOT thread-safe by default.  All HDF5 calls must be serialised.
-static std::mutex g_hdf5Mutex;
+namespace {
+
+void updatePeak(std::atomic<uint64_t> &peak, uint64_t value) {
+    uint64_t observed = peak.load(std::memory_order_relaxed);
+    while (observed < value &&
+           !peak.compare_exchange_weak(observed, value, std::memory_order_relaxed)) {
+    }
+}
+
+uint64_t elapsedUs(std::chrono::steady_clock::time_point begin,
+                   std::chrono::steady_clock::time_point end) {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(end - begin).count());
+}
+
+} // namespace
 
 // ============================================================================
 //  Construction / Destruction
 // ============================================================================
 
 DataRecorder::DataRecorder(const std::string &outputRoot,
-                           int numHdf5Workers, int numImageWorkers)
+                           Hdf5StorageMode hdf5StorageMode,
+                           int numImageWorkers)
     : outputRoot_(outputRoot)
-    , numHdf5Workers_(numHdf5Workers)
+    , hdf5StorageMode_(hdf5StorageMode)
     , numImageWorkers_(numImageWorkers)
 {
 }
@@ -76,42 +92,56 @@ void DataRecorder::start() {
     stopRequested_.store(false);
     running_.store(true);
     recordIdx_.store(0);
+    acceptedPairs_.store(0);
     pairDrops_.store(0);
-    totalWritten_.store(0);
-    lastDropWarnTime_ = std::chrono::steady_clock::now();
-
-    hdf5Workers_.reserve(numHdf5Workers_);
-    for (int i = 0; i < numHdf5Workers_; ++i) {
-        hdf5Workers_.emplace_back(&DataRecorder::hdf5WorkerLoop, this);
+    hdf5Written_.store(0);
+    hdf5Errors_.store(0);
+    imageWritten_.store(0);
+    hdf5CountDrops_.store(0);
+    hdf5ByteDrops_.store(0);
+    imageCountDrops_.store(0);
+    imageByteDrops_.store(0);
+    hdf5QueueBytes_ = 0;
+    imageQueueBytes_ = 0;
+    hdf5QueuePeakBytes_.store(0);
+    imageQueuePeakBytes_.store(0);
+    hdf5QueuePeakDepth_.store(0);
+    imageQueuePeakDepth_.store(0);
+    {
+        std::lock_guard<std::mutex> lk(statsMutex_);
+        pendingHdf5Samples_.clear();
     }
+    lastDropWarnTime_ = std::chrono::steady_clock::now();
+    lastStatsTime_ = lastDropWarnTime_;
+
+    hdf5Worker_ = std::thread(&DataRecorder::hdf5WorkerLoop, this);
 
     imageWorkers_.reserve(numImageWorkers_);
     for (int i = 0; i < numImageWorkers_; ++i) {
         imageWorkers_.emplace_back(&DataRecorder::imageWorkerLoop, this);
     }
 
-    Log::info("Recorder", "Started with " + std::to_string(numHdf5Workers_)
-             + " HDF5 + " + std::to_string(numImageWorkers_) + " image writer threads.");
+    Log::info("Recorder", "Started with 1 sequential HDF5 + "
+             + std::to_string(numImageWorkers_) + " image writer threads. HDF5 storage="
+             + storageModeName(hdf5StorageMode_) + ".");
 }
 
 void DataRecorder::stop() {
     if (!running_.load()) return;
 
     {
-        std::lock_guard<std::mutex> lk1(hdf5QueueMutex_);
-        std::lock_guard<std::mutex> lk2(imageQueueMutex_);
+        std::scoped_lock lock(hdf5QueueMutex_, imageQueueMutex_);
         Log::info("Recorder", "Stopping - flushing " + std::to_string(hdf5Queue_.size())
-             + " HDF5 + " + std::to_string(imageQueue_.size()) + " image items...");
+             + " HDF5 (" + std::to_string(hdf5QueueBytes_ / (1024 * 1024))
+             + " MiB retained) + " + std::to_string(imageQueue_.size())
+             + " image items...");
     }
 
     stopRequested_.store(true);
     hdf5QueueCv_.notify_all();
     imageQueueCv_.notify_all();
 
-    for (auto &w : hdf5Workers_) {
-        if (w.joinable()) w.join();
-    }
-    hdf5Workers_.clear();
+    if (hdf5Worker_.joinable()) hdf5Worker_.join();
 
     for (auto &w : imageWorkers_) {
         if (w.joinable()) w.join();
@@ -119,34 +149,210 @@ void DataRecorder::stop() {
     imageWorkers_.clear();
 
     running_.store(false);
+    maybeLogStats(true);
 
-    Log::info("Recorder", "Stopped.  Written: " + std::to_string(totalWritten_.load())
-             + "  Pair-drops: " + std::to_string(pairDrops_.load()));
+    Log::info("Recorder", "Stopped. Accepted=" + std::to_string(acceptedPairs_.load())
+             + " HDF5-written=" + std::to_string(hdf5Written_.load())
+             + " Image-written=" + std::to_string(imageWritten_.load())
+             + " HDF5-errors=" + std::to_string(hdf5Errors_.load())
+             + " Pair-drops=" + std::to_string(pairDrops_.load())
+             + " {h5_count=" + std::to_string(hdf5CountDrops_.load())
+             + ", h5_bytes=" + std::to_string(hdf5ByteDrops_.load())
+             + ", image_count=" + std::to_string(imageCountDrops_.load())
+             + ", image_bytes=" + std::to_string(imageByteDrops_.load()) + "}.");
 }
 
 // ============================================================================
 //  Drop warning (throttled: max 1 per second)
 // ============================================================================
 
-void DataRecorder::emitDropWarning(const char *pool, size_t queueDepth) {
+void DataRecorder::emitDropWarning(EnqueueResult reason, size_t queueDepth,
+                                   uint64_t queueBytes) {
     std::lock_guard<std::mutex> lk(dropWarnMutex_);
     auto now = std::chrono::steady_clock::now();
     if (std::chrono::duration_cast<std::chrono::seconds>(now - lastDropWarnTime_).count() >= 1) {
         lastDropWarnTime_ = now;
-        Log::warn("Recorder", std::string(pool) + " queue full (depth="
-                 + std::to_string(queueDepth) + "), dropping synced pair.  Pair-drops="
+        Log::warn("Recorder", std::string(enqueueResultName(reason))
+                 + " (depth=" + std::to_string(queueDepth)
+                 + ", retained=" + std::to_string(queueBytes / (1024 * 1024))
+                 + " MiB), dropping complete synced pair. Pair-drops="
                  + std::to_string(pairDrops_.load()));
     }
 }
 
 // ============================================================================
-//  Enqueue – pushes to BOTH queues (HDF5 and image, independently)
+//  Queue accounting and diagnostics
 // ============================================================================
 
-void DataRecorder::enqueue(const SyncedPair &pair) {
-    if (!running_.load()) return;
+uint64_t DataRecorder::retainedEventBytes(const EventSliceData &events) {
+    return events.events
+        ? static_cast<uint64_t>(events.events->capacity()) * sizeof(CdEvent)
+        : 0;
+}
+
+uint64_t DataRecorder::retainedImageBytes(const OrbbecFrameData &orbbec) {
+    return static_cast<uint64_t>(orbbec.colorData.capacity()) * sizeof(uint8_t)
+         + static_cast<uint64_t>(orbbec.depthData.capacity()) * sizeof(uint16_t);
+}
+
+const char *DataRecorder::storageModeName(Hdf5StorageMode mode) {
+    return mode == Hdf5StorageMode::Adaptive ? "adaptive" : "contiguous";
+}
+
+const char *DataRecorder::enqueueResultName(EnqueueResult result) {
+    switch (result) {
+    case EnqueueResult::Accepted: return "accepted";
+    case EnqueueResult::NotRunning: return "recorder_not_running";
+    case EnqueueResult::Hdf5CountLimit: return "hdf5_count_limit";
+    case EnqueueResult::Hdf5ByteLimit: return "hdf5_byte_limit";
+    case EnqueueResult::ImageCountLimit: return "image_count_limit";
+    case EnqueueResult::ImageByteLimit: return "image_byte_limit";
+    }
+    return "unknown";
+}
+
+void DataRecorder::maybeLogStats(bool force) {
+    std::lock_guard<std::mutex> reportLock(statsLogMutex_);
+    const auto now = std::chrono::steady_clock::now();
+    const auto window = now - lastStatsTime_;
+    if (!force && window < STATS_INTERVAL) return;
+    const double windowSec = std::max(
+        1e-6, std::chrono::duration<double>(window).count());
+    lastStatsTime_ = now;
+
+    std::vector<Hdf5WriteSample> samples;
+    {
+        std::lock_guard<std::mutex> lk(statsMutex_);
+        samples.swap(pendingHdf5Samples_);
+    }
+
+    uint64_t events = 0;
+    uint64_t fileBytes = 0;
+    uint64_t fileCreateUs = 0;
+    uint64_t datasetCreateUs = 0;
+    uint64_t datasetWriteUs = 0;
+    uint64_t finalizeUs = 0;
+    std::vector<uint64_t> latencies;
+    latencies.reserve(samples.size());
+    for (const auto &sample : samples) {
+        if (!sample.success) continue;
+        events += sample.events;
+        fileBytes += sample.fileBytes;
+        fileCreateUs += sample.fileCreateUs;
+        datasetCreateUs += sample.datasetCreateUs;
+        datasetWriteUs += sample.datasetWriteUs;
+        finalizeUs += sample.finalizeUs;
+        latencies.push_back(sample.totalUs);
+    }
+    std::sort(latencies.begin(), latencies.end());
+    const auto percentileMs = [&latencies](double q) {
+        if (latencies.empty()) return 0.0;
+        const size_t idx = static_cast<size_t>((latencies.size() - 1) * q);
+        return latencies[idx] / 1000.0;
+    };
+    const double sampleCount = static_cast<double>(latencies.size());
+
+    size_t hdfDepth = 0;
+    size_t imageDepth = 0;
+    uint64_t hdfBytes = 0;
+    uint64_t imageBytes = 0;
+    {
+        std::scoped_lock lock(hdf5QueueMutex_, imageQueueMutex_);
+        hdfDepth = hdf5Queue_.size();
+        imageDepth = imageQueue_.size();
+        hdfBytes = hdf5QueueBytes_;
+        imageBytes = imageQueueBytes_;
+    }
+
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "mode=" << storageModeName(hdf5StorageMode_)
+        << " window=" << windowSec << "s"
+        << " h5=" << latencies.size() << " (" << latencies.size() / windowSec << "/s)"
+        << " events=" << events / windowSec / 1e6 << " Mev/s"
+        << " disk=" << fileBytes / windowSec / (1024.0 * 1024.0) << " MiB/s"
+        << " latency_ms(avg/p95/p99/max)=";
+    if (sampleCount > 0) {
+        const uint64_t totalLatency = std::accumulate(
+            latencies.begin(), latencies.end(), uint64_t{0});
+        oss << totalLatency / sampleCount / 1000.0 << "/"
+            << percentileMs(0.95) << "/" << percentileMs(0.99) << "/"
+            << latencies.back() / 1000.0;
+    } else {
+        oss << "0/0/0/0";
+    }
+    oss << " phases_ms(create/dataset/write/finalize)=";
+    if (sampleCount > 0) {
+        oss << fileCreateUs / sampleCount / 1000.0 << "/"
+            << datasetCreateUs / sampleCount / 1000.0 << "/"
+            << datasetWriteUs / sampleCount / 1000.0 << "/"
+            << finalizeUs / sampleCount / 1000.0;
+    } else {
+        oss << "0/0/0/0";
+    }
+    oss << " queue_h5=" << hdfDepth << "/" << hdf5QueuePeakDepth_.load()
+        << " (" << hdfBytes / (1024 * 1024) << "/"
+        << hdf5QueuePeakBytes_.load() / (1024 * 1024) << " MiB)"
+        << " queue_img=" << imageDepth << "/" << imageQueuePeakDepth_.load()
+        << " (" << imageBytes / (1024 * 1024) << "/"
+        << imageQueuePeakBytes_.load() / (1024 * 1024) << " MiB)"
+        << " accepted=" << acceptedPairs_.load()
+        << " drops=" << pairDrops_.load()
+        << " errors=" << hdf5Errors_.load();
+    Log::info("RecorderPerf", oss.str());
+}
+
+// ============================================================================
+//  Enqueue – capacity is checked before copying the RGB-D payload
+// ============================================================================
+
+DataRecorder::EnqueueResult DataRecorder::enqueue(const SyncedPair &pair) {
+    if (!running_.load() || stopRequested_.load()) return EnqueueResult::NotRunning;
+
+    // Serialize producers so capacity cannot be claimed twice while the large
+    // RGB-D payload is copied outside the queue locks. Consumers can only make
+    // more room during this interval.
+    std::lock_guard<std::mutex> producerLock(enqueueMutex_);
+    if (!running_.load() || stopRequested_.load()) return EnqueueResult::NotRunning;
 
     const uint64_t idx = recordIdx_.fetch_add(1);
+    const uint64_t eventBytes = retainedEventBytes(pair.events);
+    const uint64_t imageBytes = retainedImageBytes(pair.orbbec);
+
+    EnqueueResult result = EnqueueResult::Accepted;
+    size_t fullDepth = 0;
+    uint64_t fullBytes = 0;
+    {
+        std::scoped_lock lock(hdf5QueueMutex_, imageQueueMutex_);
+        if (hdf5Queue_.size() >= MAX_HDF5_QUEUE) {
+            result = EnqueueResult::Hdf5CountLimit;
+            fullDepth = hdf5Queue_.size();
+            fullBytes = hdf5QueueBytes_;
+        } else if (hdf5QueueBytes_ + eventBytes > MAX_HDF5_QUEUE_BYTES) {
+            result = EnqueueResult::Hdf5ByteLimit;
+            fullDepth = hdf5Queue_.size();
+            fullBytes = hdf5QueueBytes_;
+        } else if (imageQueue_.size() >= MAX_IMAGE_QUEUE) {
+            result = EnqueueResult::ImageCountLimit;
+            fullDepth = imageQueue_.size();
+            fullBytes = imageQueueBytes_;
+        } else if (imageQueueBytes_ + imageBytes > MAX_IMAGE_QUEUE_BYTES) {
+            result = EnqueueResult::ImageByteLimit;
+            fullDepth = imageQueue_.size();
+            fullBytes = imageQueueBytes_;
+        }
+    }
+
+    if (result != EnqueueResult::Accepted) {
+        pairDrops_.fetch_add(1);
+        if (result == EnqueueResult::Hdf5CountLimit) hdf5CountDrops_.fetch_add(1);
+        if (result == EnqueueResult::Hdf5ByteLimit) hdf5ByteDrops_.fetch_add(1);
+        if (result == EnqueueResult::ImageCountLimit) imageCountDrops_.fetch_add(1);
+        if (result == EnqueueResult::ImageByteLimit) imageByteDrops_.fetch_add(1);
+        emitDropWarning(result, fullDepth, fullBytes);
+        maybeLogStats();
+        return result;
+    }
 
     WriteTask hdf5Task;
     hdf5Task.idx = idx;
@@ -154,13 +360,15 @@ void DataRecorder::enqueue(const SyncedPair &pair) {
     hdf5Task.eventCount = pair.events.eventCount();
     hdf5Task.eventStartTs = pair.events.startTs;
     hdf5Task.eventEndTs = pair.events.endTs;
+    hdf5Task.retainedEventBytes = eventBytes;
 
     WriteTask imgTask;
-    imgTask.idx    = idx;
-    imgTask.orbbec = pair.orbbec;       // copy image payload
+    imgTask.idx = idx;
+    imgTask.orbbec = pair.orbbec;       // the only large payload copy
     imgTask.eventCount = hdf5Task.eventCount;
     imgTask.eventStartTs = hdf5Task.eventStartTs;
     imgTask.eventEndTs = hdf5Task.eventEndTs;
+    imgTask.retainedImageBytes = retainedImageBytes(imgTask.orbbec);
     imgTask.events.startTs = pair.events.startTs;
     imgTask.events.endTs = pair.events.endTs;
     imgTask.events.triggerStartSeq = pair.events.triggerStartSeq;
@@ -177,30 +385,23 @@ void DataRecorder::enqueue(const SyncedPair &pair) {
     imgTask.appliedRgbFrameOffset = pair.appliedRgbFrameOffset;
     // imgTask event payload remains null: image/CSV metadata does not need it.
 
-    const char *fullPool = nullptr;
-    size_t fullDepth = 0;
     {
         std::scoped_lock lock(hdf5QueueMutex_, imageQueueMutex_);
-        if (hdf5Queue_.size() >= MAX_HDF5_QUEUE) {
-            fullPool = "HDF5";
-            fullDepth = MAX_HDF5_QUEUE;
-        } else if (imageQueue_.size() >= MAX_IMAGE_QUEUE) {
-            fullPool = "Image";
-            fullDepth = MAX_IMAGE_QUEUE;
-        } else {
-            hdf5Queue_.push_back(std::move(hdf5Task));
-            imageQueue_.push_back(std::move(imgTask));
-        }
+        hdf5QueueBytes_ += hdf5Task.retainedEventBytes;
+        imageQueueBytes_ += imgTask.retainedImageBytes;
+        hdf5Queue_.push_back(std::move(hdf5Task));
+        imageQueue_.push_back(std::move(imgTask));
+        updatePeak(hdf5QueuePeakDepth_, hdf5Queue_.size());
+        updatePeak(imageQueuePeakDepth_, imageQueue_.size());
+        updatePeak(hdf5QueuePeakBytes_, hdf5QueueBytes_);
+        updatePeak(imageQueuePeakBytes_, imageQueueBytes_);
     }
-
-    if (fullPool) {
-        pairDrops_.fetch_add(1);
-        emitDropWarning(fullPool, fullDepth);
-        return;
-    }
+    acceptedPairs_.fetch_add(1);
 
     hdf5QueueCv_.notify_one();
     imageQueueCv_.notify_one();
+    maybeLogStats();
+    return EnqueueResult::Accepted;
 }
 
 // ============================================================================
@@ -208,6 +409,24 @@ void DataRecorder::enqueue(const SyncedPair &pair) {
 // ============================================================================
 
 void DataRecorder::hdf5WorkerLoop() {
+    // These HDF5 type descriptors are identical for every file. Constructing
+    // them once also removes per-pair HDF5 metadata calls from the hot path.
+    H5::CompType eventType(sizeof(uint16_t) * 2 + sizeof(int16_t) + sizeof(int64_t));
+    size_t packedOffset = 0;
+    eventType.insertMember("x", packedOffset, H5::PredType::NATIVE_UINT16);
+    packedOffset += sizeof(uint16_t);
+    eventType.insertMember("y", packedOffset, H5::PredType::NATIVE_UINT16);
+    packedOffset += sizeof(uint16_t);
+    eventType.insertMember("p", packedOffset, H5::PredType::NATIVE_INT16);
+    packedOffset += sizeof(int16_t);
+    eventType.insertMember("t", packedOffset, H5::PredType::NATIVE_INT64);
+
+    H5::CompType memType(sizeof(CdEvent));
+    memType.insertMember("x", offsetof(CdEvent, x), H5::PredType::NATIVE_UINT16);
+    memType.insertMember("y", offsetof(CdEvent, y), H5::PredType::NATIVE_UINT16);
+    memType.insertMember("p", offsetof(CdEvent, p), H5::PredType::NATIVE_INT16);
+    memType.insertMember("t", offsetof(CdEvent, t), H5::PredType::NATIVE_INT64);
+
     while (true) {
         WriteTask task;
         {
@@ -221,9 +440,19 @@ void DataRecorder::hdf5WorkerLoop() {
 
             task = std::move(hdf5Queue_.front());
             hdf5Queue_.pop_front();
+            hdf5QueueBytes_ -= task.retainedEventBytes;
         }
 
-        writeEventHdf5(task);
+        Hdf5WriteSample sample = writeEventHdf5(task, eventType, memType);
+        if (sample.success) {
+            hdf5Written_.fetch_add(1);
+        } else {
+            hdf5Errors_.fetch_add(1);
+        }
+        {
+            std::lock_guard<std::mutex> lk(statsMutex_);
+            pendingHdf5Samples_.push_back(sample);
+        }
     }
 }
 
@@ -245,18 +474,26 @@ void DataRecorder::imageWorkerLoop() {
 
             task = std::move(imageQueue_.front());
             imageQueue_.pop_front();
+            imageQueueBytes_ -= task.retainedImageBytes;
         }
 
         writeImages(task);
-        totalWritten_.fetch_add(1);
+        imageWritten_.fetch_add(1);
     }
 }
 
 // ============================================================================
-//  HDF5 event writing (adaptive compression)
+//  HDF5 event writing (contiguous by default; adaptive optional)
 // ============================================================================
 
-void DataRecorder::writeEventHdf5(const WriteTask &task) {
+DataRecorder::Hdf5WriteSample DataRecorder::writeEventHdf5(
+    const WriteTask &task, const H5::CompType &eventType,
+    const H5::CompType &memType) {
+    Hdf5WriteSample sample;
+    sample.events = task.events.eventCount();
+    sample.rawBytes = sample.events * (sizeof(uint16_t) * 2 + sizeof(int16_t) + sizeof(int64_t));
+    const auto totalStart = std::chrono::steady_clock::now();
+
     std::ostringstream oss;
     oss << std::setfill('0') << std::setw(6) << task.idx;
     std::string idxStr = oss.str();
@@ -266,36 +503,15 @@ void DataRecorder::writeEventHdf5(const WriteTask &task) {
     try {
         std::string h5Path = (eventDir_ / (idxStr + ".h5")).string();
 
-        std::lock_guard<std::mutex> h5lock(g_hdf5Mutex);
-
-        // Define the compound data type matching Python's structured array
-        H5::CompType eventType(sizeof(uint16_t) * 2 + sizeof(int16_t) + sizeof(int64_t));
-        size_t offset = 0;
-        eventType.insertMember("x", offset, H5::PredType::NATIVE_UINT16);
-        offset += sizeof(uint16_t);
-        eventType.insertMember("y", offset, H5::PredType::NATIVE_UINT16);
-        offset += sizeof(uint16_t);
-        eventType.insertMember("p", offset, H5::PredType::NATIVE_INT16);
-        offset += sizeof(int16_t);
-        eventType.insertMember("t", offset, H5::PredType::NATIVE_INT64);
-
-        // Memory type matching actual CdEvent struct (may have padding)
-        H5::CompType memType(sizeof(CdEvent));
-        memType.insertMember("x", offsetof(CdEvent, x), H5::PredType::NATIVE_UINT16);
-        memType.insertMember("y", offsetof(CdEvent, y), H5::PredType::NATIVE_UINT16);
-        memType.insertMember("p", offsetof(CdEvent, p), H5::PredType::NATIVE_INT16);
-        memType.insertMember("t", offsetof(CdEvent, t), H5::PredType::NATIVE_INT64);
-
         hsize_t nEvents = task.events.eventCount();
         hsize_t dims[1] = {nEvents};
         H5::DataSpace dataspace(1, dims);
 
-        // ── Adaptive compression ────────────────────────────────────────
-        //  ≤100K events → gzip level 4 (fast, good ratio)
-        //  ≤500K events → gzip level 1 (minimal CPU cost)
-        //  >500K events → NO compression (raw throughput priority)
+        // The default property list produces a contiguous, uncompressed
+        // fixed-size dataset. Adaptive mode is retained for A/B comparison
+        // and backward-equivalent storage behaviour.
         H5::DSetCreatPropList plist;
-        if (nEvents > 0) {
+        if (hdf5StorageMode_ == Hdf5StorageMode::Adaptive && nEvents > 0) {
             hsize_t chunkSize;
             if (nEvents <= 100000) {
                 chunkSize = std::min(nEvents, hsize_t(8192));
@@ -306,21 +522,31 @@ void DataRecorder::writeEventHdf5(const WriteTask &task) {
                 plist.setChunk(1, &chunkSize);
                 plist.setDeflate(1);
             } else {
-                // No compression – just chunked for large writes
+                // No compression, but keep the legacy chunked layout.
                 chunkSize = std::min(nEvents, hsize_t(65536));
                 plist.setChunk(1, &chunkSize);
-                // no setDeflate → uncompressed
             }
         }
 
+        auto phaseStart = std::chrono::steady_clock::now();
         H5::H5File file(h5Path, H5F_ACC_TRUNC);
-        H5::DataSet dataset = file.createDataSet("events", eventType, dataspace, plist);
+        auto phaseEnd = std::chrono::steady_clock::now();
+        sample.fileCreateUs = elapsedUs(phaseStart, phaseEnd);
 
+        phaseStart = phaseEnd;
+        H5::DataSet dataset = file.createDataSet("events", eventType, dataspace, plist);
+        phaseEnd = std::chrono::steady_clock::now();
+        sample.datasetCreateUs = elapsedUs(phaseStart, phaseEnd);
+
+        phaseStart = phaseEnd;
         if (nEvents > 0) {
             dataset.write(task.events.eventData(), memType);
         }
+        phaseEnd = std::chrono::steady_clock::now();
+        sample.datasetWriteUs = elapsedUs(phaseStart, phaseEnd);
 
-        // Attributes – stored on the FILE (matching Python: h5f.attrs[...])
+        phaseStart = phaseEnd;
+        // Attributes are stored on the file, matching the existing schema.
         {
             H5::DataSpace attrSpace(H5S_SCALAR);
             auto attrType = H5::PredType::NATIVE_INT64;
@@ -335,7 +561,12 @@ void DataRecorder::writeEventHdf5(const WriteTask &task) {
             a2.write(attrType, &endTs);
         }
 
+        dataset.close();
         file.close();
+        phaseEnd = std::chrono::steady_clock::now();
+        sample.finalizeUs = elapsedUs(phaseStart, phaseEnd);
+        sample.fileBytes = std::filesystem::file_size(h5Path);
+        sample.success = true;
     }
     catch (const H5::Exception &e) {
         Log::error("Recorder", "HDF5 error for " + idxStr + ": " + e.getDetailMsg());
@@ -343,6 +574,9 @@ void DataRecorder::writeEventHdf5(const WriteTask &task) {
     catch (const std::exception &e) {
         Log::error("Recorder", "Event write error for " + idxStr + ": " + e.what());
     }
+
+    sample.totalUs = elapsedUs(totalStart, std::chrono::steady_clock::now());
+    return sample;
 }
 
 // ============================================================================

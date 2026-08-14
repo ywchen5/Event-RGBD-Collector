@@ -138,6 +138,19 @@ static OrbbecColorControlConfig parseColorControlConfig(int argc, char *argv[]) 
     return cfg;
 }
 
+static DataRecorder::Hdf5StorageMode parseHdf5StorageMode(int argc, char *argv[]) {
+    std::string mode = getFlagValue(argc, argv, "--hdf5-storage", "contiguous");
+    std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (mode == "adaptive") return DataRecorder::Hdf5StorageMode::Adaptive;
+    if (mode != "contiguous") {
+        Log::warn("Main", "Unknown --hdf5-storage '" + mode
+                  + "'. Using contiguous.");
+    }
+    return DataRecorder::Hdf5StorageMode::Contiguous;
+}
+
 // Get first positional argument (non-flag, non-flag-value)
 // @code-review: also an identifier function
 static std::string getPositional(int argc, char *argv[]) {
@@ -151,6 +164,7 @@ static std::string getPositional(int argc, char *argv[]) {
             std::strcmp(argv[i], "--stop-after-triggers") == 0 ||
             std::strcmp(argv[i], "--rgb-event-offset-us") == 0 ||
             std::strcmp(argv[i], "--rgb-event-offset-frames") == 0 ||
+            std::strcmp(argv[i], "--hdf5-storage") == 0 ||
             std::strcmp(argv[i], "--color-format") == 0 ||
             std::strcmp(argv[i], "--color-auto-exposure") == 0 ||
             std::strcmp(argv[i], "--color-exposure") == 0 ||
@@ -405,7 +419,8 @@ int main(int argc, char *argv[]) {
     // ════════════════════════════════════════════════════════════════════
     std::unique_ptr<DataRecorder> recorder;
     if (storeEnabled && hasEventCam) {
-        recorder = std::make_unique<DataRecorder>(outputRoot);
+        recorder = std::make_unique<DataRecorder>(
+            outputRoot, parseHdf5StorageMode(argc, argv));
         recorder->start();
         const std::string sessionLogPath = recorder->sessionPath() + "/session.log";
         if (Log::setFile(sessionLogPath)) {
@@ -607,10 +622,25 @@ int main(int argc, char *argv[]) {
     // ════════════════════════════════════════════════════════════════════
     //  5.  Cleanup
     // ════════════════════════════════════════════════════════════════════
-    if (recorder) recorder->stop();
+    // Stop pair production first, then transfer every pair that Sync had
+    // already completed. Previously Recorder was stopped first, so pairs left
+    // in Sync's output queue could never be enqueued (57 in data814).
     if (sync) sync->stop();
+    uint64_t shutdownDrainedPairs = 0;
+    if (recorder && sync) {
+        while (sync->popPair(pair)) {
+            if (!pair.valid) continue;
+            recorder->enqueue(pair);
+            ++pairCount;
+            ++shutdownDrainedPairs;
+        }
+        Log::info("Main", "Shutdown drained "
+                  + std::to_string(shutdownDrainedPairs)
+                  + " completed Sync pairs into Recorder.");
+    }
     if (hasEventCam) prophesee->stop();
     if (orbbec) orbbec->stop();
+    if (recorder) recorder->stop();
 
     Log::info("Main", "Finished. Synced pairs: " + std::to_string(pairCount)
              + "  Orbbec-only frames: " + std::to_string(obOnlyCount));

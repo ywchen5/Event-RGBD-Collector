@@ -230,13 +230,41 @@ DropReason dropReason;
 
 data813 已证明 Recorder 在 event backlog 前已经无法维持输入速率。
 
-- [ ] `DataRecorder::enqueue()` 先检查容量，再复制完整 event/RGBD payload。
-- [ ] enqueue 返回明确结果和 drop reason。
-- [ ] Recorder 过载时继续按完整 pair 丢弃。
-- [ ] 队列按总字节数限制并记录驻留内存，不只按 task 数量。
-- [ ] 减少 `pairFront_`、`pairQueue_`、main、Recorder 之间的 event vector 全量复制。
-- [ ] 使用 move 或 `shared_ptr<const EventBuffer>` 传递只读 payload。
-- [ ] 当前 4 个 HDF5 worker 被 `g_hdf5Mutex` 包围，实际 HDF5 create/write/close 串行；先改为一个明确的顺序 writer 并减少无效并发。
+- [x] `DataRecorder::enqueue()` 先检查容量，再复制完整 event/RGBD payload。
+- [x] enqueue 返回明确结果和 drop reason。
+- [x] Recorder 过载时继续按完整 pair 丢弃。
+- [x] 队列按总字节数限制并记录驻留内存，不只按 task 数量。
+- [x] 减少 `pairFront_`、`pairQueue_`、main、Recorder 之间的 event vector 全量复制。
+- [x] 使用 `shared_ptr<const EventBuffer>` 在 slicer、Sync 和 Recorder 间传递只读 event payload。
+- [x] 将 4 个由 `g_hdf5Mutex` 串行化的 worker 改为一个明确的顺序 HDF5 writer，并复用 HDF5 compound type。
+- [x] 增加 `RecorderPerf` 周期统计：文件/秒、event/秒、实际磁盘 MiB/s、总耗时
+  avg/p95/p99/max、create/dataset/write/finalize 分段耗时、queue 深度和驻留字节峰值。
+- [x] 默认使用无压缩 contiguous dataset，保持每 pair 一个 H5、字段和属性不变；可用
+  `--hdf5-storage adaptive` 恢复原 gzip/chunk 策略做 A/B 对照。
+- [x] 修复关闭顺序：先停止 Sync 产出，排空已经完成的 Sync pair，再停止相机并 flush Recorder。
+- [x] 16 Hz blinking 压力测试验证 contiguous 文件可读且 H5/RGB/depth/CSV 均为 1709；
+  无 HDF5 error，但 HDF5 稳态约 `22～26 files/s`、`176～219 MiB/s`，queue 达到 200/
+  `1931 MiB` 并明确丢弃 145 pair，尚不能维持 30 pair/s。
+- [x] 16 Hz 测试分段耗时确认瓶颈主要在 `dataset.write`（约 `33～40 ms`）；
+  file create、dataset create、attributes/close 合计约 `3 ms`。
+- [x] 补充 10 Hz contiguous 联合压力测试发现写盘会反向影响 Event 实时性：输入约
+  `17.1～18.3 Mev/s` 时 slicer 仅维持约 `14.1～16.3 Mev/s`，最终 CD shed 2172 个 chunk/
+  `141,027,049` events，`982/2003` slice incomplete。Recorder 本身 1016 accepted/written、
+  drop 0，但这是上游 incomplete 限流后的结果，不能视为 30 pair/s 验收通过。
+- [x] 随后相同负载 A/B 复测：contiguous 仅启动期 shed 9 chunks、1 incomplete，adaptive
+  为 0 shed/0 incomplete，说明上一次 contiguous 大量 shedding 不是稳定必现；仍需通过线程/
+  图像写入统计解释系统状态差异。
+- [x] A/B 中 contiguous 实时约 `22～27 H5/s`，998 accepted、72 pair drop；adaptive 约
+  `15～18 H5/s`，954 accepted、378 pair drop。两组 mean event 分别约 555K/572K，负载接近，
+  contiguous 明显优于 adaptive，应继续作为 HDF5 默认模式。
+- [x] 相机停止后的 backlog flush 达到 contiguous `96 H5/s / 543 MiB/s`、adaptive
+  `39 H5/s / 273 MiB/s`，远高于实时阶段，说明活跃相机/Event/图像编码存在资源竞争，
+  单纯磁盘顺序带宽不是唯一限制。
+- [ ] 增加 RGB/depth 分阶段写入统计；MJPG 输入优先直接保存原 JPEG bitstream，避免再次
+  decode + JPEG quality 95 re-encode；评估降低 depth PNG 压缩等级以减少实时 CPU 竞争。
+- [ ] 给 Event callback/slicer 更高线程优先级，给 HDF5/image writer 更低优先级，验证过载时
+  优先保住完整 event；Recorder 不足时应丢完整 pair，而不是先产生 incomplete slice。
+- [ ] 使用相同 16 Hz 条件验证分片/连续 HDF5 是否能把单 pair 等效耗时降到 `<33.3 ms`。
 - [ ] 评估连续/分片 HDF5：事件连续 dataset + 每个 slice 的 offset/count/start/end 索引。
 - [ ] 如考虑移除 HDF5 mutex，先用 `H5is_library_threadsafe()` 验证库，并进行真实 benchmark。
 - [ ] 将每帧单文件与连续文件在吞吐、恢复能力和分析便利性上对比。
@@ -312,9 +340,11 @@ data811 回归锚点：
 8. [x] 完整 slice 的连续事件 buffer 通过 `shared_ptr<const CdEventBuffer>` 在
    Sync/PairQueue/Recorder 间只读共享；incomplete slice 只传递计数和 gap 元数据。
 
-data814 全程10 Hz blinking 回归显示输入约 `18.4 Mev/s`，原 slicer 稳态只能消费约
-`14.6 Mev/s`，`1455/1676` slice incomplete；Recorder drop 为0，保存 residual 为
-`-678～+2 us`。批量复制优化仍需相同10 Hz条件上机验证。
+data814 原全程 10 Hz blinking 回归显示输入约 `18.4 Mev/s` 时，旧 slicer 稳态只能消费约
+`14.6 Mev/s`，`1455/1676` slice incomplete。批量复制和共享 buffer 优化后的
+5 Hz -> 10 Hz 实拍中，输入/复制速率分别为 `18.129/18.133 Mev/s`，CD shed、丢失 event、
+incomplete slice 和 slice queue drop 均为 0，source lag 保持 NORMAL。Event 处理阶段已满足
+当前 Songling 需求；该次 `1008/2621` Recorder pair drop 明确来自 HDF5 写盘背压。
 
 ### 阶段 C：恢复同步活性
 
@@ -324,9 +354,11 @@ data814 全程10 Hz blinking 回归显示输入约 `18.4 Mev/s`，原 slicer 稳
 
 ### 阶段 D：解除写盘背压
 
-1. enqueue 检查前置、减少复制。
-2. HDF5 单 writer + 连续/分片格式实验。
-3. 按完整 pair 和明确原因丢弃。
+1. [x] enqueue 检查前置、减少复制、按 count/bytes 双重限制队列。
+2. [x] 单 HDF5 writer、contiguous 无压缩模式和分阶段性能统计。
+3. [x] 按完整 pair 和明确原因丢弃。
+4. [ ] 使用相同 blinking 条件实拍，对比默认 contiguous 与 `--hdf5-storage adaptive`。
+5. [ ] 若单文件 contiguous 仍不能维持 30 pair/s，再实验连续/分片 HDF5 格式。
 
 ### 阶段 E：可选有损限流
 
