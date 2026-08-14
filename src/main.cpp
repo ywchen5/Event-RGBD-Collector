@@ -20,6 +20,7 @@
 #include <optional>
 #include <algorithm>
 #include <cctype>
+#include <sstream>
 
 // OpenCV for visualisation
 #include <opencv2/core.hpp>
@@ -313,6 +314,18 @@ static cv::Mat renderLogPanel(int width, int height) {
 int main(int argc, char *argv[]) {
     std::signal(SIGINT, signalHandler);
 
+    std::ostringstream commandLine;
+    for (int i = 0; i < argc; ++i) {
+        if (i > 0) commandLine << ' ';
+        const std::string arg = argv[i] ? argv[i] : "";
+        if (arg.find_first_of(" \t\"") != std::string::npos) {
+            commandLine << '"' << arg << '"';
+        } else {
+            commandLine << arg;
+        }
+    }
+    Log::info("Main", "Command line: " + commandLine.str());
+
     // ── Parse arguments ─────────────────────────────────────────────────
     bool storeEnabled   = hasFlag(argc, argv, "--store");
     bool displayEnabled = !hasFlag(argc, argv, "--no-display");
@@ -392,6 +405,12 @@ int main(int argc, char *argv[]) {
     if (storeEnabled && hasEventCam) {
         recorder = std::make_unique<DataRecorder>(outputRoot);
         recorder->start();
+        const std::string sessionLogPath = recorder->sessionPath() + "/session.log";
+        if (Log::setFile(sessionLogPath)) {
+            Log::info("Main", "Session log: " + sessionLogPath);
+        } else {
+            Log::warn("Main", "Could not open session log: " + sessionLogPath);
+        }
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -585,5 +604,6 @@ int main(int argc, char *argv[]) {
 
     Log::info("Main", "Finished. Synced pairs: " + std::to_string(pairCount)
              + "  Orbbec-only frames: " + std::to_string(obOnlyCount));
+    Log::closeFile();
     return 0;
 }

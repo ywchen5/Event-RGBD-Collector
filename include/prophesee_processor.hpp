@@ -4,9 +4,11 @@
 #include <thread>
 #include <mutex>
 #include <atomic>
+#include <array>
 #include <vector>
 #include <deque>
 #include <cstdint>
+#include <limits>
 
 // Metavision SDK
 #include <metavision/sdk/driver/camera.h>
@@ -114,6 +116,7 @@ public:
 private:
     /// Main loop running on the worker thread.
     void processingLoop();
+    void publishEventBufferStats();
 
     // ── Camera / SDK objects ───────────────────────────────────────────
     Metavision::Camera cam_;
@@ -139,7 +142,14 @@ private:
     static constexpr size_t MAX_SLICE_QUEUE = 60;  // ~2 s @ 30 fps
     std::deque<EventSliceData> sliceQueue_;
     mutable std::mutex         sliceMutex_;
-    std::atomic<bool>          newSliceReady_{false};
+
+    // Queue-residency diagnostics. These are updated while sliceMutex_ is
+    // held, then published atomically so the monitor never has to traverse
+    // event payloads on the hot path.
+    std::atomic<uint64_t> sliceQueueEventCount_{0};
+    std::atomic<uint64_t> sliceQueueBytes_{0};
+    std::atomic<uint64_t> sliceQueuePeakBytes_{0};
+    std::atomic<uint64_t> sliceQueueDropCount_{0};
 
     // ── CD visualisation frame (front-buffer pattern) ──────────────────
     CdFrameData       frameFront_;
@@ -152,6 +162,38 @@ private:
     int64_t              lastTriggerHostReceiptUs_ = 0;
     bool                 triggerActive_ = false;
 
+    // CD callback diagnostics. The SDK callback owns the non-atomic baseline
+    // values; only the published values are read by the monitor thread.
+    static constexpr int64_t EXPECTED_TRIGGER_INTERVAL_US = 33333;
+    static constexpr std::array<int64_t, 12> CALLBACK_DURATION_BOUNDS_US = {
+        50, 100, 250, 500, 1000, 2000,
+        5000, 10000, 20000, 50000, 100000,
+        std::numeric_limits<int64_t>::max()
+    };
+    std::atomic<uint64_t> cdBatchCount_{0};
+    std::atomic<uint64_t> cdEventCount_{0};
+    std::atomic<uint64_t> cdBatchDropCount_{0};
+    std::atomic<int64_t>  latestCdFirstTs_{0};
+    std::atomic<int64_t>  latestCdLastTs_{0};
+    std::atomic<int64_t>  latestCdHostReceiptUs_{0};
+    std::atomic<int64_t>  latestCdCallbackDurationUs_{0};
+    std::atomic<uint64_t> cdCallbackDurationTotalUs_{0};
+    std::atomic<int64_t>  cdCallbackDurationWindowMaxUs_{0};
+    std::array<std::atomic<uint64_t>, CALLBACK_DURATION_BOUNDS_US.size()>
+        cdCallbackDurationHistogram_{};
+
+    bool    sourceLagBaselineReady_ = false;
+    int64_t sourceLagBaseHostReceiptUs_ = 0;
+    int64_t sourceLagBaseEventTs_ = 0;
+    std::atomic<int64_t> sourceLagGrowthUs_{0};
+
+    std::atomic<uint64_t> eventBufferCount_{0};
+    std::atomic<uint64_t> eventBufferCapacity_{0};
+    std::atomic<uint64_t> eventBufferBytes_{0};
+    std::atomic<uint64_t> eventBufferCapacityBytes_{0};
+    std::atomic<uint64_t> eventBufferPeakBytes_{0};
+    std::atomic<int64_t>  eventBufferCoverageUs_{0};
+
     // ── Trigger diagnostics ────────────────────────────────────────────
     //    Min interval filter: reject any rising edge closer than half
     //    a frame period to the previous accepted trigger.  This filters
@@ -160,6 +202,11 @@ private:
     std::atomic<uint64_t> trigAccepted_{0};
     std::atomic<uint64_t> trigRejected_{0};
     std::atomic<uint64_t> slicesProduced_{0};
+    std::atomic<int64_t>  latestTriggerTs_{0};
+    std::atomic<int64_t>  latestTriggerHostReceiptUs_{0};
+    std::atomic<int64_t>  latestTriggerIntervalUs_{0};
+    std::atomic<uint64_t> latestTriggerEstimatedPeriods_{0};
+    std::atomic<uint64_t> triggerGapCount_{0};
 public:
     uint64_t trigAccepted() const { return trigAccepted_.load(); }
     uint64_t trigRejected() const { return trigRejected_.load(); }

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <deque>
 #include <vector>
+#include <fstream>
 
 /**
  * @brief Centralised, thread-safe logging utility.
@@ -27,6 +28,59 @@ namespace Log {
 inline std::mutex &ioMutex() {
     static std::mutex mtx;
     return mtx;
+}
+
+inline std::ofstream &fileStream() {
+    static std::ofstream stream;
+    return stream;
+}
+
+inline std::deque<std::string> &pendingFileLines() {
+    static std::deque<std::string> lines;
+    return lines;
+}
+
+inline constexpr size_t PENDING_FILE_LINES_MAX = 10000;
+
+inline void writeFileOrBufferLocked(const std::string &text) {
+    auto &stream = fileStream();
+    if (stream.is_open()) {
+        stream << text << std::endl;
+        return;
+    }
+
+    auto &pending = pendingFileLines();
+    pending.push_back(text);
+    while (pending.size() > PENDING_FILE_LINES_MAX) {
+        pending.pop_front();
+    }
+}
+
+/// Attach a session log file and flush all startup messages buffered before
+/// the recorder created its session directory.
+inline bool setFile(const std::string &path) {
+    std::lock_guard<std::mutex> lk(ioMutex());
+    auto &stream = fileStream();
+    if (stream.is_open()) stream.close();
+    stream.clear();
+    stream.open(path, std::ios::out | std::ios::trunc);
+    if (!stream.is_open()) return false;
+
+    for (const auto &line : pendingFileLines()) {
+        stream << line << '\n';
+    }
+    pendingFileLines().clear();
+    stream.flush();
+    return stream.good();
+}
+
+inline void closeFile() {
+    std::lock_guard<std::mutex> lk(ioMutex());
+    auto &stream = fileStream();
+    if (stream.is_open()) {
+        stream.flush();
+        stream.close();
+    }
 }
 
 // ── Timestamp helper ───────────────────────────────────────────────────
@@ -82,18 +136,24 @@ inline std::vector<LogEntry> getLogSnapshot() {
 // ── Single-line log ────────────────────────────────────────────────────
 
 inline void info(const std::string &tag, const std::string &msg) {
+    const std::string line = timestamp() + "  [" + tag + "]  " + msg;
     std::lock_guard<std::mutex> lk(ioMutex());
-    std::cout << timestamp() << "  [" << tag << "]  " << msg << std::endl;
+    std::cout << line << std::endl;
+    writeFileOrBufferLocked(line);
 }
 
 inline void warn(const std::string &tag, const std::string &msg) {
+    const std::string line = timestamp() + "  [" + tag + "]  [WARN] " + msg;
     std::lock_guard<std::mutex> lk(ioMutex());
-    std::cerr << timestamp() << "  [" << tag << "]  [WARN] " << msg << std::endl;
+    std::cerr << line << std::endl;
+    writeFileOrBufferLocked(line);
 }
 
 inline void error(const std::string &tag, const std::string &msg) {
+    const std::string line = timestamp() + "  [" + tag + "]  [ERROR] " + msg;
     std::lock_guard<std::mutex> lk(ioMutex());
-    std::cerr << timestamp() << "  [" << tag << "]  [ERROR] " << msg << std::endl;
+    std::cerr << line << std::endl;
+    writeFileOrBufferLocked(line);
 }
 
 // ── Boxed banner block ─────────────────────────────────────────────────
@@ -164,6 +224,7 @@ inline void banner(const std::string &title, const std::string &body,
 
     std::lock_guard<std::mutex> lk(ioMutex());
     std::cout << "\n" << oss.str() << "\n" << std::endl;
+    writeFileOrBufferLocked(oss.str());
 }
 
 // ── Compact key:value row builder ──────────────────────────────────────
