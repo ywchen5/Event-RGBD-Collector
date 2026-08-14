@@ -181,7 +181,6 @@ private:
     uint64_t totalPairCount_ = 0;   // never reset
     uint64_t orbDropCount_   = 0;
     uint64_t evsDropCount_   = 0;
-    uint64_t orbEnqueueLogCount_ = 0;
     std::vector<int64_t> diffSamples_;  // for periodic average / max
     std::chrono::steady_clock::time_point startTime_;
 };

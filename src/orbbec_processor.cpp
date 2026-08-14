@@ -74,27 +74,6 @@ OrbbecMetadataSnapshot readMetadataSnapshot(const std::shared_ptr<ob::Frame> &fr
     return meta;
 }
 
-std::string metadataSummary(const char *name, const OrbbecMetadataSnapshot &meta) {
-    std::ostringstream oss;
-    int availableCount = 0;
-    for (int64_t value : meta.values) {
-        if (value != -1) {
-            ++availableCount;
-        }
-    }
-    oss << name << " meta: size=" << meta.metadataSize
-        << " hex=" << meta.metadataHex
-        << " available=" << availableCount
-        << " sensor_ts=" << meta.sensorTimestamp
-        << " timestamp=" << meta.timestamp
-        << " frame_number=" << meta.frameNumber
-        << " exposure=" << meta.exposure
-        << " gain=" << meta.gain
-        << " fps=" << meta.actualFrameRate
-        << " gpio=" << meta.gpioInputData;
-    return oss.str();
-}
-
 std::string permissionToString(OBPermissionType permission) {
     switch (permission) {
         case OB_PERMISSION_DENY: return "deny";
@@ -152,12 +131,11 @@ OrbbecProcessor::OrbbecProcessor(const OrbbecColorControlConfig &colorControl)
 
     try {
         const bool globalTimestampSupported = device_->isGlobalTimestampSupported();
-        Log::info("Orbbec", std::string("Global timestamp supported: ")
-                 + (globalTimestampSupported ? "true" : "false"));
         if (globalTimestampSupported) {
             device_->enableGlobalTimestamp(true);
-            Log::info("Orbbec", "Global timestamp enabled.");
         }
+        Log::info("Orbbec", std::string("Global timestamp: ")
+                 + (globalTimestampSupported ? "enabled" : "not supported"));
     }
     catch (const std::exception &e) {
         Log::warn("Orbbec", std::string("Global timestamp setup failed: ") + e.what());
@@ -539,28 +517,6 @@ void OrbbecProcessor::processingLoop() {
             const int64_t alignedDeltaUs = static_cast<int64_t>(oColorTs)
                                          - static_cast<int64_t>(oDepthTs);
 
-            // First-frame logging (mirrors the Python version)
-            if (!firstFrameLogged_) {
-                Log::info("Orbbec", "First raw pair - color_idx=" + std::to_string(rawColor->index())
-                         + " depth_idx=" + std::to_string(rawDepth->index())
-                         + " color_ts=" + std::to_string(rawColor->timeStampUs())
-                         + " depth_ts=" + std::to_string(rawDepth->timeStampUs())
-                         + " delta=" + std::to_string(rawDeltaUs) + " us");
-                Log::info("Orbbec", "First color frame - device_ts=" + std::to_string(oColorTs)
-                         + " idx=" + std::to_string(colorFrame->index())
-                         + " us  sys_ts=" + std::to_string(colorFrame->systemTimeStampUs()) + " us");
-                Log::info("Orbbec", "First depth frame - device_ts=" + std::to_string(oDepthTs)
-                         + " idx=" + std::to_string(depthFrame->index())
-                         + " us  sys_ts=" + std::to_string(depthFrame->systemTimeStampUs()) + " us");
-                Log::info("Orbbec", "First color global_ts=" + std::to_string(colorFrame->globalTimeStampUs())
-                         + " raw_color_global_ts=" + std::to_string(rawColor->globalTimeStampUs()));
-                Log::info("Orbbec", metadataSummary("aligned color", colorMeta));
-                Log::info("Orbbec", metadataSummary("aligned depth", depthMeta));
-                Log::info("Orbbec", metadataSummary("raw color", rawColorMeta));
-                Log::info("Orbbec", metadataSummary("raw depth", rawDepthMeta));
-                Log::info("Orbbec", "First aligned pair delta=" + std::to_string(alignedDeltaUs) + " us");
-                firstFrameLogged_ = true;
-            }
             if (fpsFrameCount % 30 == 0 && std::llabs(alignedDeltaUs) > 5000) {
                 Log::warn("Orbbec", "RGB/depth timestamp delta is large: raw_delta="
                          + std::to_string(rawDeltaUs) + " us aligned_delta="

@@ -33,7 +33,9 @@ struct OrbbecMetadataSnapshot {
 };
 
 struct OrbbecColorControlConfig {
-    bool logSupportedProperties = true;
+    // Verbose property enumeration is available for dedicated camera
+    // diagnostics, but disabled during normal capture.
+    bool logSupportedProperties = false;
     OBFormat colorFormat = OB_FORMAT_MJPG;
     std::string colorFormatName = "MJPG";
     std::optional<bool> autoExposure;
@@ -184,5 +186,4 @@ private:
     mutable std::mutex          frameMutex_;
     std::atomic<bool>           newFrameReady_{false};
 
-    bool firstFrameLogged_ = false;
 };
