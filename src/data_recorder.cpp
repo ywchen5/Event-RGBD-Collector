@@ -150,8 +150,8 @@ void DataRecorder::enqueue(const SyncedPair &pair) {
 
     WriteTask hdf5Task;
     hdf5Task.idx = idx;
-    hdf5Task.events = pair.events;      // copy full event payload
-    hdf5Task.eventCount = pair.events.events.size();
+    hdf5Task.events = pair.events;      // shared immutable event payload
+    hdf5Task.eventCount = pair.events.eventCount();
     hdf5Task.eventStartTs = pair.events.startTs;
     hdf5Task.eventEndTs = pair.events.endTs;
 
@@ -175,7 +175,7 @@ void DataRecorder::enqueue(const SyncedPair &pair) {
     imgTask.mappedColorTimestampUs = pair.mappedColorTimestampUs;
     imgTask.mappedDepthTimestampUs = pair.mappedDepthTimestampUs;
     imgTask.appliedRgbFrameOffset = pair.appliedRgbFrameOffset;
-    // imgTask.events.events left empty: image/CSV metadata does not need it.
+    // imgTask event payload remains null: image/CSV metadata does not need it.
 
     const char *fullPool = nullptr;
     size_t fullDepth = 0;
@@ -286,7 +286,7 @@ void DataRecorder::writeEventHdf5(const WriteTask &task) {
         memType.insertMember("p", offsetof(CdEvent, p), H5::PredType::NATIVE_INT16);
         memType.insertMember("t", offsetof(CdEvent, t), H5::PredType::NATIVE_INT64);
 
-        hsize_t nEvents = task.events.events.size();
+        hsize_t nEvents = task.events.eventCount();
         hsize_t dims[1] = {nEvents};
         H5::DataSpace dataspace(1, dims);
 
@@ -317,7 +317,7 @@ void DataRecorder::writeEventHdf5(const WriteTask &task) {
         H5::DataSet dataset = file.createDataSet("events", eventType, dataspace, plist);
 
         if (nEvents > 0) {
-            dataset.write(task.events.events.data(), memType);
+            dataset.write(task.events.eventData(), memType);
         }
 
         // Attributes – stored on the FILE (matching Python: h5f.attrs[...])

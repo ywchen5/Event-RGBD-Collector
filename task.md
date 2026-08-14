@@ -304,8 +304,17 @@ data811 回归锚点：
 2. [x] 使用预分配 chunk pool 和有界 CD queue。
 3. [x] 将 trigger slicing 移至独立线程。
 4. [x] 使用完整/incomplete slice descriptor。
+5. [x] `CdEvent` 与 `Metavision::EventCD` 统一为同一16字节类型，slicer 使用
+   `vector::insert` 批量追加整个 chunk，移除逐事件字段转换和 `push_back`。
+6. [x] 增加 slicer bulk-copy chunk/event 数、复制速率、平均/最大耗时和线程占用统计。
+7. [x] slice event buffer 初始预留12个 chunk，超出后按1.5倍增长，避免每个 chunk
+   执行精确 `reserve` 导致同一 slice 内反复搬运已有事件。
+8. [x] 完整 slice 的连续事件 buffer 通过 `shared_ptr<const CdEventBuffer>` 在
+   Sync/PairQueue/Recorder 间只读共享；incomplete slice 只传递计数和 gap 元数据。
 
-阶段 B 的代码实现已完成；preview on/off 的真实吞吐对比和 data814 同条件压力回归仍需上机验证。
+data814 全程10 Hz blinking 回归显示输入约 `18.4 Mev/s`，原 slicer 稳态只能消费约
+`14.6 Mev/s`，`1455/1676` slice incomplete；Recorder drop 为0，保存 residual 为
+`-678～+2 us`。批量复制优化仍需相同10 Hz条件上机验证。
 
 ### 阶段 C：恢复同步活性
 

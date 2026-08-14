@@ -490,7 +490,7 @@ void SyncProcessor::syncLoop() {
                           + "->" + std::to_string(pair.events.triggerEndSeq)
                           + " event_start=" + std::to_string(pair.events.startTs)
                           + " event_end=" + std::to_string(pair.events.endTs)
-                          + " events=" + std::to_string(pair.events.events.size())
+                          + " events=" + std::to_string(pair.events.eventCount())
                           + " orb_advance=" + std::to_string(orbLogicalAdvance)
                           + " event_advance=" + std::to_string(eventLogicalAdvance)
                           + " applied_rgb_offset=" + std::to_string(pair.appliedRgbFrameOffset)

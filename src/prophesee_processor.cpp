@@ -148,7 +148,7 @@ bool PropheseeProcessor::popSlice(EventSliceData &out) {
 
     out = std::move(sliceQueue_.front());
     sliceQueue_.pop_front();
-    const uint64_t count = static_cast<uint64_t>(out.events.size());
+    const uint64_t count = static_cast<uint64_t>(out.eventCount());
     sliceQueueEventCount_.fetch_sub(count, std::memory_order_relaxed);
     sliceQueueBytes_.fetch_sub(count * sizeof(CdEvent), std::memory_order_relaxed);
     return true;
@@ -352,15 +352,29 @@ void PropheseeProcessor::slicerLoop() {
                     static_cast<int64_t>(events.front().t) < eventBuffer_.back().t) {
                     eventOrderBroken = true;
                 }
-                eventBuffer_.reserve(eventBuffer_.size() + events.size());
-                for (const auto &event : events) {
-                    eventBuffer_.push_back({
-                        static_cast<uint16_t>(event.x),
-                        static_cast<uint16_t>(event.y),
-                        static_cast<int16_t>(event.p),
-                        static_cast<int64_t>(event.t)
+
+                const int64_t copyStartUs = steadyNowUs();
+                const size_t requiredCapacity = eventBuffer_.size() + events.size();
+                if (requiredCapacity > eventBuffer_.capacity()) {
+                    const size_t geometricCapacity = eventBuffer_.capacity()
+                        + eventBuffer_.capacity() / 2;
+                    const size_t newCapacity = std::max({
+                        requiredCapacity,
+                        geometricCapacity,
+                        INITIAL_SLICE_EVENT_CAPACITY
                     });
+                    eventBuffer_.reserve(newCapacity);
+                    slicerBufferGrowthCount_.fetch_add(1, std::memory_order_relaxed);
                 }
+                eventBuffer_.insert(eventBuffer_.end(), events.begin(), events.end());
+                const int64_t copyDurationUs = steadyNowUs() - copyStartUs;
+                slicerCopiedChunkCount_.fetch_add(1, std::memory_order_relaxed);
+                slicerCopiedEventCount_.fetch_add(
+                    static_cast<uint64_t>(events.size()), std::memory_order_relaxed);
+                slicerCopyDurationTotalUs_.fetch_add(
+                    static_cast<uint64_t>(std::max<int64_t>(0, copyDurationUs)),
+                    std::memory_order_relaxed);
+                updateAtomicMax(slicerCopyDurationWindowMaxUs_, copyDurationUs);
                 publishEventBufferStats();
             }
             continue;
@@ -411,13 +425,14 @@ void PropheseeProcessor::slicerLoop() {
             [](int64_t ts, const CdEvent &event) { return ts < event.t; });
 
         EventSliceData slice;
+        CdEventBuffer sliceEvents;
         if (first == eventBuffer_.begin() && after == eventBuffer_.end()) {
-            slice.events = std::move(eventBuffer_);
+            sliceEvents = std::move(eventBuffer_);
             eventBuffer_.clear();
         } else {
-            slice.events.assign(std::make_move_iterator(first),
-                                std::make_move_iterator(after));
-            std::vector<CdEvent> remaining;
+            sliceEvents.assign(std::make_move_iterator(first),
+                               std::make_move_iterator(after));
+            CdEventBuffer remaining;
             remaining.reserve(static_cast<size_t>(eventBuffer_.end() - after));
             remaining.assign(std::make_move_iterator(after),
                              std::make_move_iterator(eventBuffer_.end()));
@@ -430,7 +445,7 @@ void PropheseeProcessor::slicerLoop() {
         slice.triggerEndSeq = marker.sequence;
         slice.triggerStartHostReceiptUs = lastTriggerHostReceiptUs_;
         slice.triggerEndHostReceiptUs = marker.hostReceiptUs;
-        slice.savedEventCount = static_cast<uint64_t>(slice.events.size());
+        slice.savedEventCount = static_cast<uint64_t>(sliceEvents.size());
         slice.complete = true;
         slice.dropReason = EventDropReason::None;
 
@@ -462,14 +477,18 @@ void PropheseeProcessor::slicerLoop() {
         slice.sliceSeq = slicesProduced_.fetch_add(1, std::memory_order_relaxed) + 1;
         if (!slice.complete) {
             incompleteSlicesProduced_.fetch_add(1, std::memory_order_relaxed);
+        } else if (!sliceEvents.empty()) {
+            // Downstream consumers only read event data. Share this immutable
+            // buffer across Sync front/queue copies and Recorder tasks.
+            slice.events = std::make_shared<CdEventBuffer>(std::move(sliceEvents));
         }
 
-        const uint64_t queuedEvents = static_cast<uint64_t>(slice.events.size());
+        const uint64_t queuedEvents = static_cast<uint64_t>(slice.eventCount());
         {
             std::lock_guard<std::mutex> lock(sliceMutex_);
             if (sliceQueue_.size() >= MAX_SLICE_QUEUE) {
                 const uint64_t droppedEvents = static_cast<uint64_t>(
-                    sliceQueue_.front().events.size());
+                    sliceQueue_.front().eventCount());
                 sliceQueueEventCount_.fetch_sub(droppedEvents, std::memory_order_relaxed);
                 sliceQueueBytes_.fetch_sub(droppedEvents * sizeof(CdEvent),
                                            std::memory_order_relaxed);
@@ -719,6 +738,10 @@ void PropheseeProcessor::processingLoop() {
     uint64_t previousDroppedEvents = cdDroppedEventCount_.load();
     uint64_t previousIncompleteSlices = incompleteSlicesProduced_.load();
     uint64_t previousPreviewDrops = previewDropCount_.load();
+    uint64_t previousSlicerCopiedChunks = slicerCopiedChunkCount_.load();
+    uint64_t previousSlicerCopiedEvents = slicerCopiedEventCount_.load();
+    uint64_t previousSlicerCopyDurationUs = slicerCopyDurationTotalUs_.load();
+    uint64_t previousSlicerBufferGrowths = slicerBufferGrowthCount_.load();
     uint64_t previousCallbackDurationTotalUs = cdCallbackDurationTotalUs_.load();
     std::array<uint64_t, CALLBACK_DURATION_BOUNDS_US.size()> previousHistogram{};
     for (size_t i = 0; i < previousHistogram.size(); ++i) {
@@ -742,6 +765,10 @@ void PropheseeProcessor::processingLoop() {
         const uint64_t droppedEvents = cdDroppedEventCount_.load();
         const uint64_t incompleteSlices = incompleteSlicesProduced_.load();
         const uint64_t previewDrops = previewDropCount_.load();
+        const uint64_t slicerCopiedChunks = slicerCopiedChunkCount_.load();
+        const uint64_t slicerCopiedEvents = slicerCopiedEventCount_.load();
+        const uint64_t slicerCopyDurationUs = slicerCopyDurationTotalUs_.load();
+        const uint64_t slicerBufferGrowths = slicerBufferGrowthCount_.load();
         const uint64_t callbackDurationTotalUs = cdCallbackDurationTotalUs_.load();
 
         const uint64_t windowBatches = batchCount - previousBatchCount;
@@ -755,6 +782,14 @@ void PropheseeProcessor::processingLoop() {
         const uint64_t windowDroppedEvents = droppedEvents - previousDroppedEvents;
         const uint64_t windowIncomplete = incompleteSlices - previousIncompleteSlices;
         const uint64_t windowPreviewDrops = previewDrops - previousPreviewDrops;
+        const uint64_t windowSlicerCopiedChunks = slicerCopiedChunks
+                                               - previousSlicerCopiedChunks;
+        const uint64_t windowSlicerCopiedEvents = slicerCopiedEvents
+                                               - previousSlicerCopiedEvents;
+        const uint64_t windowSlicerCopyUs = slicerCopyDurationUs
+                                          - previousSlicerCopyDurationUs;
+        const uint64_t windowSlicerBufferGrowths = slicerBufferGrowths
+                                                 - previousSlicerBufferGrowths;
         const uint64_t windowCallbackUs = callbackDurationTotalUs
                                         - previousCallbackDurationTotalUs;
 
@@ -769,8 +804,11 @@ void PropheseeProcessor::processingLoop() {
         }
         const int64_t callbackMaxUs = cdCallbackDurationWindowMaxUs_.exchange(0);
         const int64_t triggerCallbackMaxUs = triggerCallbackWindowMaxUs_.exchange(0);
+        const int64_t slicerCopyMaxUs = slicerCopyDurationWindowMaxUs_.exchange(0);
         const double callbackAverageUs = windowBatches == 0 ? 0.0
             : static_cast<double>(windowCallbackUs) / windowBatches;
+        const double slicerCopyAverageUs = windowSlicerCopiedChunks == 0 ? 0.0
+            : static_cast<double>(windowSlicerCopyUs) / windowSlicerCopiedChunks;
         const int64_t callbackP95Us = histogramPercentile(
             histogramDelta, CALLBACK_DURATION_BOUNDS_US, 0.95, callbackMaxUs);
         const int64_t callbackP99Us = histogramPercentile(
@@ -831,6 +869,17 @@ void PropheseeProcessor::processingLoop() {
              .kv("CD sheds total/window", std::to_string(cdSheds) + "/"
                                            + std::to_string(windowCdSheds))
              .kv("CD dropped ev window", windowDroppedEvents)
+             .kv("Slicer copied chunks/ev", std::to_string(windowSlicerCopiedChunks)
+                                               + "/"
+                                               + std::to_string(windowSlicerCopiedEvents))
+             .kvf("Slicer bulk-copy rate", windowSlicerCopiedEvents / elapsed / 1e6,
+                  3, " Mev/s")
+             .kv("Slicer copy avg/max", std::to_string(
+                    static_cast<int64_t>(std::llround(slicerCopyAverageUs))) + "/"
+                    + std::to_string(slicerCopyMaxUs) + " us")
+             .kvf("Slicer copy CPU", windowSlicerCopyUs / (elapsed * 1e6) * 100.0,
+                  2, " %")
+             .kv("Slicer buffer growths", windowSlicerBufferGrowths)
              .kv("Slicer buffer events", eventBufferCount_.load())
              .kv("Slicer buffer coverage", eventBufferCoverageUs_.load(), " us")
              .kv("Slicer bytes/peak", std::to_string(eventBufferBytes_.load()) + "/"
@@ -874,6 +923,10 @@ void PropheseeProcessor::processingLoop() {
         previousDroppedEvents = droppedEvents;
         previousIncompleteSlices = incompleteSlices;
         previousPreviewDrops = previewDrops;
+        previousSlicerCopiedChunks = slicerCopiedChunks;
+        previousSlicerCopiedEvents = slicerCopiedEvents;
+        previousSlicerCopyDurationUs = slicerCopyDurationUs;
+        previousSlicerBufferGrowths = slicerBufferGrowths;
         previousCallbackDurationTotalUs = callbackDurationTotalUs;
         monitorStart = now;
     }
@@ -908,6 +961,10 @@ void PropheseeProcessor::processingLoop() {
               + " incomplete_slices=" + std::to_string(incompleteSlicesProduced_.load())
               + " slice_queue_drops=" + std::to_string(sliceQueueDropCount_.load())
               + " preview_drops=" + std::to_string(previewDropCount_.load())
+              + " slicer_copied_chunks=" + std::to_string(slicerCopiedChunkCount_.load())
+              + " slicer_copied_events=" + std::to_string(slicerCopiedEventCount_.load())
+              + " slicer_copy_us=" + std::to_string(slicerCopyDurationTotalUs_.load())
+              + " slicer_buffer_growths=" + std::to_string(slicerBufferGrowthCount_.load())
               + " source_lag_growth_us=" + std::to_string(sourceLagGrowthUs_.load())
               + " cd_queue_peak_bytes=" + std::to_string(cdQueuePeakBytes_.load())
               + " slicer_peak_bytes=" + std::to_string(eventBufferPeakBytes_.load())

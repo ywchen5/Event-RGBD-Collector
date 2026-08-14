@@ -11,8 +11,11 @@
 #include <limits>
 #include <condition_variable>
 #include <memory>
+#include <type_traits>
+#include <cstddef>
 
 // Metavision SDK
+#include <metavision/sdk/base/events/event_cd.h>
 #include <metavision/sdk/driver/camera.h>
 #include <metavision/sdk/core/algorithms/periodic_frame_generation_algorithm.h>
 #include <metavision/hal/facilities/i_trigger_in.h>
@@ -21,16 +24,23 @@
 
 /**
  * @brief A single CD event (x, y, polarity, timestamp).
- *        Mirrors Metavision::EventCD but stored in a plain struct
- *        so the caller doesn't need to include the SDK headers.
+ *
+ * Use the SDK type end-to-end so a complete producer chunk can be appended
+ * with one bulk vector operation instead of reconstructing every event.
+ * Its native 16-byte layout is converted to the existing packed HDF5 type by
+ * DataRecorder, so the on-disk format remains unchanged.
  */
-// @code-review: a single event representation
-struct CdEvent {
-    uint16_t x;
-    uint16_t y;
-    int16_t  p;      // 0 or 1
-    int64_t  t;      // microseconds
-};
+using CdEvent = Metavision::EventCD;
+using CdEventBuffer = std::vector<CdEvent>;
+static_assert(std::is_standard_layout<CdEvent>::value,
+              "CdEvent must remain standard-layout for HDF5 field offsets");
+static_assert(std::is_trivially_copyable<CdEvent>::value,
+              "CdEvent must support an optimized bulk copy");
+static_assert(sizeof(CdEvent) == 16,
+              "Unexpected Metavision EventCD ABI; review HDF5 memory type");
+static_assert(offsetof(CdEvent, x) == 0 && offsetof(CdEvent, y) == 2 &&
+              offsetof(CdEvent, p) == 4 && offsetof(CdEvent, t) == 8,
+              "Unexpected Metavision EventCD field layout");
 
 enum class EventDropReason : uint8_t {
     None = 0,
@@ -55,7 +65,7 @@ inline const char *eventDropReasonName(EventDropReason reason) {
  *        Mirrors the Python slice_queue.put({'event_volume', 'start_ts', 'end_ts'}).
  */
 struct EventSliceData {
-    std::vector<CdEvent> events;
+    std::shared_ptr<const CdEventBuffer> events;
     int64_t startTs = 0;   // µs – timestamp of the slice-start trigger
     int64_t endTs   = 0;   // µs – timestamp of the slice-end trigger
     uint64_t triggerStartSeq = 0;
@@ -69,6 +79,14 @@ struct EventSliceData {
     uint64_t droppedEventCount = 0;
     EventDropReason dropReason = EventDropReason::None;
     bool valid      = false;
+
+    size_t eventCount() const noexcept {
+        return events ? events->size() : 0;
+    }
+
+    const CdEvent *eventData() const noexcept {
+        return events && !events->empty() ? events->data() : nullptr;
+    }
 };
 
 /**
@@ -220,6 +238,8 @@ private:
     static constexpr uint64_t MAX_CD_QUEUE_BYTES = 32ULL * 1024ULL * 1024ULL;
     static constexpr size_t CD_CHUNK_POOL_SIZE = 40;
     static constexpr size_t MAX_PREVIEW_CHUNKS = 2;
+    static constexpr size_t INITIAL_SLICE_EVENT_CAPACITY =
+        CD_CHUNK_EVENT_CAPACITY * 12;
 
     std::vector<std::shared_ptr<CdChunk>> cdChunkPool_;
     size_t nextPoolSearchIndex_ = 0;
@@ -241,7 +261,7 @@ private:
     void publishCdQueueStatsLocked();
 
     // Slicer-owned state. Only atomic snapshots are read by the monitor.
-    std::vector<CdEvent> eventBuffer_;
+    CdEventBuffer eventBuffer_;
     int64_t              lastTriggerTs_ = 0;
     int64_t              lastTriggerHostReceiptUs_ = 0;
     bool                 triggerActive_ = false;
@@ -283,6 +303,11 @@ private:
     std::atomic<uint64_t> eventBufferCapacityBytes_{0};
     std::atomic<uint64_t> eventBufferPeakBytes_{0};
     std::atomic<int64_t>  eventBufferCoverageUs_{0};
+    std::atomic<uint64_t> slicerCopiedChunkCount_{0};
+    std::atomic<uint64_t> slicerCopiedEventCount_{0};
+    std::atomic<uint64_t> slicerCopyDurationTotalUs_{0};
+    std::atomic<int64_t>  slicerCopyDurationWindowMaxUs_{0};
+    std::atomic<uint64_t> slicerBufferGrowthCount_{0};
 
     std::atomic<uint64_t> cdQueueChunkCount_{0};
     std::atomic<uint64_t> cdQueueEventCount_{0};
