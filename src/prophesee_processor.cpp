@@ -1,10 +1,12 @@
 #include "prophesee_processor.hpp"
 #include "logger.hpp"
-#include <chrono>
-#include <cstring>
+
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstring>
+#include <iterator>
 #include <numeric>
 
 namespace {
@@ -45,63 +47,59 @@ int64_t histogramPercentile(const std::array<uint64_t, N> &counts,
 }
 
 // ============================================================================
-//  Construction / Destruction
+//  Construction / destruction
 // ============================================================================
 
 PropheseeProcessor::PropheseeProcessor(int accumulationTimeUs,
-                                       const std::string &filePath)
+                                       const std::string &filePath,
+                                       bool previewEnabled)
     : accumulationTimeUs_(accumulationTimeUs)
     , filePath_(filePath)
-{
-    // ── Open the camera ────────────────────────────────────────────────
+    , previewEnabled_(previewEnabled) {
     if (filePath_.empty()) {
         cam_ = Metavision::Camera::from_first_available();
     } else {
         cam_ = Metavision::Camera::from_file(filePath_);
     }
 
-    // ── Sensor geometry ────────────────────────────────────────────────
     auto &geometry = cam_.geometry();
-    width_  = geometry.width();
+    width_ = geometry.width();
     height_ = geometry.height();
-    Log::info("Prophesee", "Sensor geometry: " + std::to_string(width_) + " x " + std::to_string(height_));
+    Log::info("Prophesee", "Sensor geometry: " + std::to_string(width_) + " x "
+              + std::to_string(height_));
 
-    // ── Biases (diff_on = 76, diff_off = 20) ──────────────────────────
     try {
         auto *biases = cam_.biases().get_facility();
         if (biases) {
-            biases->set("bias_diff_on",  76);
+            biases->set("bias_diff_on", 76);
             biases->set("bias_diff_off", 20);
             Log::info("Prophesee", "Biases set: diff_on=76, diff_off=20");
         }
-    }
-    catch (const std::exception &e) {
+    } catch (const std::exception &e) {
         Log::warn("Prophesee", std::string("Could not set biases: ") + e.what());
     }
 
-    // ── ERC (Event Rate Control) – 20 M events/sec ────────────────────
     try {
         auto &erc = cam_.erc_module();
         erc.enable(true);
-        erc.set_cd_event_rate(20000000); // @code-review: control the max event rate
+        erc.set_cd_event_rate(20000000);
         Log::info("Prophesee", "ERC enabled at 20M events/sec");
-    }
-    catch (const std::exception &e) {
+    } catch (const std::exception &e) {
         Log::warn("Prophesee", std::string("Could not configure ERC: ") + e.what());
     }
 
-    // ── External trigger (MAIN channel, rising edge) ───────────────────
     try {
-        auto *trigger_in = cam_.get_device().get_facility<Metavision::I_TriggerIn>();
-        if (trigger_in) {
-            trigger_in->enable(Metavision::I_TriggerIn::Channel::Main);
+        auto *triggerIn = cam_.get_device().get_facility<Metavision::I_TriggerIn>();
+        if (triggerIn) {
+            triggerIn->enable(Metavision::I_TriggerIn::Channel::Main);
             Log::info("Prophesee", "Trigger-in enabled on MAIN channel");
         }
-    }
-    catch (const std::exception &e) {
+    } catch (const std::exception &e) {
         Log::warn("Prophesee", std::string("Could not enable trigger-in: ") + e.what());
     }
 
+    Log::info("Prophesee", std::string("Preview pipeline: ")
+              + (previewEnabled_ ? "enabled (independent lossy worker)" : "disabled"));
     Log::info("Prophesee", "Initialised.");
 }
 
@@ -118,6 +116,7 @@ void PropheseeProcessor::start() {
     if (running_.load()) return;
 
     stopRequested_.store(false);
+    pipelineStopRequested_.store(false);
     running_.store(true);
     workerThread_ = std::thread(&PropheseeProcessor::processingLoop, this);
     Log::info("Prophesee", "Worker thread started.");
@@ -127,22 +126,19 @@ void PropheseeProcessor::stop() {
     if (!running_.load()) return;
 
     stopRequested_.store(true);
-    if (workerThread_.joinable()) {
-        workerThread_.join();
-    }
+    if (workerThread_.joinable()) workerThread_.join();
     running_.store(false);
     Log::info("Prophesee", "Worker thread stopped.");
 }
 
 // ============================================================================
-//  Thread-safe accessors
+//  Thread-safe output accessors
 // ============================================================================
 
 bool PropheseeProcessor::getLatestSlice(EventSliceData &out) {
     std::lock_guard<std::mutex> lock(sliceMutex_);
     if (sliceQueue_.empty()) return false;
-
-    out = sliceQueue_.back();   // peek at newest
+    out = sliceQueue_.back();
     return true;
 }
 
@@ -152,9 +148,9 @@ bool PropheseeProcessor::popSlice(EventSliceData &out) {
 
     out = std::move(sliceQueue_.front());
     sliceQueue_.pop_front();
-    const uint64_t eventCount = static_cast<uint64_t>(out.events.size());
-    sliceQueueEventCount_.fetch_sub(eventCount, std::memory_order_relaxed);
-    sliceQueueBytes_.fetch_sub(eventCount * sizeof(CdEvent), std::memory_order_relaxed);
+    const uint64_t count = static_cast<uint64_t>(out.events.size());
+    sliceQueueEventCount_.fetch_sub(count, std::memory_order_relaxed);
+    sliceQueueBytes_.fetch_sub(count * sizeof(CdEvent), std::memory_order_relaxed);
     return true;
 }
 
@@ -165,92 +161,404 @@ size_t PropheseeProcessor::sliceQueueSize() const {
 
 bool PropheseeProcessor::getLatestFrame(CdFrameData &out) {
     if (!newFrameReady_.load()) return false;
-
     std::lock_guard<std::mutex> lock(frameMutex_);
     out = frameFront_;
     newFrameReady_.store(false);
     return true;
 }
 
+// ============================================================================
+//  Fixed chunk pool and bounded input queue
+// ============================================================================
+
+void PropheseeProcessor::initialiseChunkPool() {
+    cdChunkPool_.clear();
+    cdChunkPool_.reserve(CD_CHUNK_POOL_SIZE);
+    for (size_t i = 0; i < CD_CHUNK_POOL_SIZE; ++i) {
+        auto chunk = std::make_shared<CdChunk>();
+        chunk->events.reserve(CD_CHUNK_EVENT_CAPACITY);
+        cdChunkPool_.push_back(std::move(chunk));
+    }
+    nextPoolSearchIndex_ = 0;
+}
+
+std::shared_ptr<PropheseeProcessor::CdChunk>
+PropheseeProcessor::acquireChunkLocked() {
+    for (size_t n = 0; n < cdChunkPool_.size(); ++n) {
+        const size_t i = (nextPoolSearchIndex_ + n) % cdChunkPool_.size();
+        if (cdChunkPool_[i].use_count() == 1) {
+            cdChunkPool_[i]->events.clear();
+            nextPoolSearchIndex_ = (i + 1) % cdChunkPool_.size();
+            return cdChunkPool_[i];
+        }
+    }
+    return {};
+}
+
+void PropheseeProcessor::publishCdQueueStatsLocked() {
+    const uint64_t bytes = queuedCdEventCount_ * sizeof(Metavision::EventCD);
+    cdQueueChunkCount_.store(static_cast<uint64_t>(queuedCdChunkCount_),
+                             std::memory_order_relaxed);
+    cdQueueEventCount_.store(queuedCdEventCount_, std::memory_order_relaxed);
+    cdQueueBytes_.store(bytes, std::memory_order_relaxed);
+    updateAtomicMax(cdQueuePeakBytes_, bytes);
+}
+
+void PropheseeProcessor::coalesceAdjacentGapsLocked() {
+    if (slicerInputQueue_.size() < 2) return;
+    for (auto it = slicerInputQueue_.begin(); it != slicerInputQueue_.end();) {
+        auto next = std::next(it);
+        if (next == slicerInputQueue_.end()) break;
+        if (it->type == SlicerInput::Type::Gap &&
+            next->type == SlicerInput::Type::Gap &&
+            it->gap.reason == next->gap.reason) {
+            it->gap.firstTs = std::min(it->gap.firstTs, next->gap.firstTs);
+            it->gap.lastTs = std::max(it->gap.lastTs, next->gap.lastTs);
+            it->gap.eventCount += next->gap.eventCount;
+            slicerInputQueue_.erase(next);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void PropheseeProcessor::appendGapAtTailLocked(int64_t firstTs, int64_t lastTs,
+                                                uint64_t eventCount,
+                                                EventDropReason reason) {
+    if (eventCount == 0) return;
+    if (!slicerInputQueue_.empty() &&
+        slicerInputQueue_.back().type == SlicerInput::Type::Gap &&
+        slicerInputQueue_.back().gap.reason == reason) {
+        auto &gap = slicerInputQueue_.back().gap;
+        gap.firstTs = std::min(gap.firstTs, firstTs);
+        gap.lastTs = std::max(gap.lastTs, lastTs);
+        gap.eventCount += eventCount;
+        return;
+    }
+
+    SlicerInput item;
+    item.type = SlicerInput::Type::Gap;
+    item.gap = {firstTs, lastTs, eventCount, reason};
+    slicerInputQueue_.push_back(std::move(item));
+}
+
+bool PropheseeProcessor::dropOldestCdChunkLocked(EventDropReason reason) {
+    auto it = std::find_if(slicerInputQueue_.begin(), slicerInputQueue_.end(),
+                           [](const SlicerInput &item) {
+                               return item.type == SlicerInput::Type::CdChunk && item.chunk;
+                           });
+    if (it == slicerInputQueue_.end()) return false;
+
+    const auto &events = it->chunk->events;
+    const uint64_t count = static_cast<uint64_t>(events.size());
+    const int64_t firstTs = events.empty() ? 0 : static_cast<int64_t>(events.front().t);
+    const int64_t lastTs = events.empty() ? firstTs : static_cast<int64_t>(events.back().t);
+
+    queuedCdChunkCount_--;
+    queuedCdEventCount_ -= count;
+    it->chunk.reset();
+    it->type = SlicerInput::Type::Gap;
+    it->gap = {firstTs, lastTs, count, reason};
+
+    cdBatchDropCount_.fetch_add(1, std::memory_order_relaxed);
+    cdDroppedEventCount_.fetch_add(count, std::memory_order_relaxed);
+    cdQueueShedCount_.fetch_add(1, std::memory_order_relaxed);
+    coalesceAdjacentGapsLocked();
+    publishCdQueueStatsLocked();
+    return true;
+}
+
+void PropheseeProcessor::sealFillingChunkLocked() {
+    if (!fillingChunk_ || fillingChunk_->events.empty()) return;
+
+    const uint64_t newEvents = static_cast<uint64_t>(fillingChunk_->events.size());
+    const uint64_t newBytes = newEvents * sizeof(Metavision::EventCD);
+    while ((queuedCdChunkCount_ >= MAX_QUEUED_CD_CHUNKS ||
+            queuedCdEventCount_ * sizeof(Metavision::EventCD) + newBytes >
+                MAX_CD_QUEUE_BYTES) &&
+           dropOldestCdChunkLocked(EventDropReason::CdQueueOverflow)) {
+    }
+
+    SlicerInput item;
+    item.type = SlicerInput::Type::CdChunk;
+    item.chunk = fillingChunk_;
+    slicerInputQueue_.push_back(std::move(item));
+    ++queuedCdChunkCount_;
+    queuedCdEventCount_ += newEvents;
+
+    if (previewEnabled_) {
+        while (previewQueue_.size() >= MAX_PREVIEW_CHUNKS) {
+            previewQueue_.pop_front();
+            previewDropCount_.fetch_add(1, std::memory_order_relaxed);
+        }
+        previewQueue_.push_back(fillingChunk_);
+    }
+
+    fillingChunk_.reset();
+    publishCdQueueStatsLocked();
+    slicerCv_.notify_one();
+    if (previewEnabled_) previewCv_.notify_one();
+}
+
 void PropheseeProcessor::publishEventBufferStats() {
     const uint64_t count = static_cast<uint64_t>(eventBuffer_.size());
     const uint64_t capacity = static_cast<uint64_t>(eventBuffer_.capacity());
     const uint64_t bytes = count * sizeof(CdEvent);
-
     eventBufferCount_.store(count, std::memory_order_relaxed);
     eventBufferCapacity_.store(capacity, std::memory_order_relaxed);
     eventBufferBytes_.store(bytes, std::memory_order_relaxed);
-    eventBufferCapacityBytes_.store(capacity * sizeof(CdEvent), std::memory_order_relaxed);
+    eventBufferCapacityBytes_.store(capacity * sizeof(CdEvent),
+                                    std::memory_order_relaxed);
     updateAtomicMax(eventBufferPeakBytes_, bytes);
 
     int64_t coverageUs = 0;
     if (eventBuffer_.size() >= 2) {
-        coverageUs = std::max<int64_t>(0, eventBuffer_.back().t - eventBuffer_.front().t);
+        coverageUs = std::max<int64_t>(0,
+            eventBuffer_.back().t - eventBuffer_.front().t);
     }
     eventBufferCoverageUs_.store(coverageUs, std::memory_order_relaxed);
 }
 
 // ============================================================================
-//  Processing loop (runs on worker thread)
+//  Independent trigger slicer
+// ============================================================================
+
+void PropheseeProcessor::slicerLoop() {
+    std::vector<CdGap> pendingGaps;
+    bool eventOrderBroken = false;
+
+    while (!pipelineStopRequested_.load()) {
+        SlicerInput input;
+        {
+            std::unique_lock<std::mutex> lock(inputMutex_);
+            slicerCv_.wait(lock, [this] {
+                return pipelineStopRequested_.load() || !slicerInputQueue_.empty();
+            });
+            if (pipelineStopRequested_.load()) break;
+
+            input = std::move(slicerInputQueue_.front());
+            slicerInputQueue_.pop_front();
+            if (input.type == SlicerInput::Type::CdChunk && input.chunk) {
+                --queuedCdChunkCount_;
+                queuedCdEventCount_ -= input.chunk->events.size();
+                publishCdQueueStatsLocked();
+            }
+        }
+
+        if (input.type == SlicerInput::Type::CdChunk && input.chunk) {
+            if (triggerActive_) {
+                const auto &events = input.chunk->events;
+                if (!eventBuffer_.empty() && !events.empty() &&
+                    static_cast<int64_t>(events.front().t) < eventBuffer_.back().t) {
+                    eventOrderBroken = true;
+                }
+                eventBuffer_.reserve(eventBuffer_.size() + events.size());
+                for (const auto &event : events) {
+                    eventBuffer_.push_back({
+                        static_cast<uint16_t>(event.x),
+                        static_cast<uint16_t>(event.y),
+                        static_cast<int16_t>(event.p),
+                        static_cast<int64_t>(event.t)
+                    });
+                }
+                publishEventBufferStats();
+            }
+            continue;
+        }
+
+        if (input.type == SlicerInput::Type::Gap) {
+            pendingGaps.push_back(input.gap);
+            continue;
+        }
+
+        if (input.type != SlicerInput::Type::Trigger) continue;
+        const TriggerMarker marker = input.trigger;
+
+        if (!triggerActive_) {
+            triggerActive_ = true;
+            lastTriggerTs_ = marker.timestampUs;
+            lastTriggerHostReceiptUs_ = marker.hostReceiptUs;
+
+            eventBuffer_.erase(
+                std::remove_if(eventBuffer_.begin(), eventBuffer_.end(),
+                               [&marker](const CdEvent &event) {
+                                   return event.t <= marker.timestampUs;
+                               }),
+                eventBuffer_.end());
+            pendingGaps.erase(
+                std::remove_if(pendingGaps.begin(), pendingGaps.end(),
+                               [&marker](const CdGap &gap) {
+                                   return gap.lastTs <= marker.timestampUs;
+                               }),
+                pendingGaps.end());
+            publishEventBufferStats();
+            continue;
+        }
+
+        if (eventOrderBroken) {
+            std::stable_sort(eventBuffer_.begin(), eventBuffer_.end(),
+                             [](const CdEvent &a, const CdEvent &b) {
+                                 return a.t < b.t;
+                             });
+            eventOrderBroken = false;
+        }
+
+        const auto first = std::upper_bound(
+            eventBuffer_.begin(), eventBuffer_.end(), lastTriggerTs_,
+            [](int64_t ts, const CdEvent &event) { return ts < event.t; });
+        const auto after = std::upper_bound(
+            first, eventBuffer_.end(), marker.timestampUs,
+            [](int64_t ts, const CdEvent &event) { return ts < event.t; });
+
+        EventSliceData slice;
+        if (first == eventBuffer_.begin() && after == eventBuffer_.end()) {
+            slice.events = std::move(eventBuffer_);
+            eventBuffer_.clear();
+        } else {
+            slice.events.assign(std::make_move_iterator(first),
+                                std::make_move_iterator(after));
+            std::vector<CdEvent> remaining;
+            remaining.reserve(static_cast<size_t>(eventBuffer_.end() - after));
+            remaining.assign(std::make_move_iterator(after),
+                             std::make_move_iterator(eventBuffer_.end()));
+            eventBuffer_ = std::move(remaining);
+        }
+
+        slice.startTs = lastTriggerTs_;
+        slice.endTs = marker.timestampUs;
+        slice.triggerStartSeq = marker.sequence - 1;
+        slice.triggerEndSeq = marker.sequence;
+        slice.triggerStartHostReceiptUs = lastTriggerHostReceiptUs_;
+        slice.triggerEndHostReceiptUs = marker.hostReceiptUs;
+        slice.savedEventCount = static_cast<uint64_t>(slice.events.size());
+        slice.complete = true;
+        slice.dropReason = EventDropReason::None;
+
+        for (auto it = pendingGaps.begin(); it != pendingGaps.end();) {
+            if (it->lastTs <= lastTriggerTs_) {
+                it = pendingGaps.erase(it);
+                continue;
+            }
+            if (it->firstTs <= marker.timestampUs) {
+                slice.complete = false;
+                slice.droppedEventCount += it->eventCount;
+                if (slice.dropReason == EventDropReason::None) {
+                    slice.dropReason = it->reason;
+                }
+                if (it->lastTs <= marker.timestampUs) {
+                    it = pendingGaps.erase(it);
+                } else {
+                    it->firstTs = marker.timestampUs + 1;
+                    it->eventCount = 0;
+                    ++it;
+                }
+            } else {
+                ++it;
+            }
+        }
+
+        slice.inputEventCount = slice.savedEventCount + slice.droppedEventCount;
+        slice.valid = true;
+        slice.sliceSeq = slicesProduced_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (!slice.complete) {
+            incompleteSlicesProduced_.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        const uint64_t queuedEvents = static_cast<uint64_t>(slice.events.size());
+        {
+            std::lock_guard<std::mutex> lock(sliceMutex_);
+            if (sliceQueue_.size() >= MAX_SLICE_QUEUE) {
+                const uint64_t droppedEvents = static_cast<uint64_t>(
+                    sliceQueue_.front().events.size());
+                sliceQueueEventCount_.fetch_sub(droppedEvents, std::memory_order_relaxed);
+                sliceQueueBytes_.fetch_sub(droppedEvents * sizeof(CdEvent),
+                                           std::memory_order_relaxed);
+                sliceQueue_.pop_front();
+                sliceQueueDropCount_.fetch_add(1, std::memory_order_relaxed);
+            }
+            sliceQueue_.push_back(std::move(slice));
+            sliceQueueEventCount_.fetch_add(queuedEvents, std::memory_order_relaxed);
+            const uint64_t newBytes = sliceQueueBytes_.fetch_add(
+                queuedEvents * sizeof(CdEvent), std::memory_order_relaxed)
+                + queuedEvents * sizeof(CdEvent);
+            updateAtomicMax(sliceQueuePeakBytes_, newBytes);
+        }
+
+        lastTriggerTs_ = marker.timestampUs;
+        lastTriggerHostReceiptUs_ = marker.hostReceiptUs;
+        publishEventBufferStats();
+    }
+}
+
+// ============================================================================
+//  Independent lossy display path
+// ============================================================================
+
+void PropheseeProcessor::previewLoop() {
+    while (!pipelineStopRequested_.load()) {
+        std::shared_ptr<CdChunk> chunk;
+        {
+            std::unique_lock<std::mutex> lock(inputMutex_);
+            previewCv_.wait(lock, [this] {
+                return pipelineStopRequested_.load() || !previewQueue_.empty();
+            });
+            if (pipelineStopRequested_.load()) break;
+
+            // Always consume the newest preview chunk. Older preview chunks
+            // have no value for a live dashboard and may be discarded safely.
+            while (previewQueue_.size() > 1) {
+                previewQueue_.pop_front();
+                previewDropCount_.fetch_add(1, std::memory_order_relaxed);
+            }
+            chunk = std::move(previewQueue_.front());
+            previewQueue_.pop_front();
+        }
+
+        if (frameGenerator_ && chunk && !chunk->events.empty()) {
+            frameGenerator_->process_events(chunk->events.data(),
+                                            chunk->events.data() + chunk->events.size());
+        }
+    }
+}
+
+// ============================================================================
+//  Camera callbacks, monitoring and lifecycle
 // ============================================================================
 
 void PropheseeProcessor::processingLoop() {
-    // ── PeriodicFrameGenerationAlgorithm for visualisation ─────────────
-    Metavision::PeriodicFrameGenerationAlgorithm frameGen(
-        width_, height_, accumulationTimeUs_, /* fps */ 30);
+    initialiseChunkPool();
 
-    frameGen.set_output_callback(
-        [this](Metavision::timestamp ts, cv::Mat &frame) {
-            // Convert OpenCV Mat to raw byte buffer and publish
-            CdFrameData fData;
-            fData.width  = static_cast<uint32_t>(frame.cols);
-            fData.height = static_cast<uint32_t>(frame.rows);
-            fData.ts     = ts;
-
-            size_t bytes = frame.total() * frame.elemSize();
-            fData.frameData.resize(bytes);
-            std::memcpy(fData.frameData.data(), frame.data, bytes);
-            fData.valid = true;
-
-            {
+    if (previewEnabled_) {
+        frameGenerator_ = std::make_unique<Metavision::PeriodicFrameGenerationAlgorithm>(
+            width_, height_, accumulationTimeUs_, 30);
+        frameGenerator_->set_output_callback(
+            [this](Metavision::timestamp ts, cv::Mat &frame) {
+                CdFrameData output;
+                output.width = static_cast<uint32_t>(frame.cols);
+                output.height = static_cast<uint32_t>(frame.rows);
+                output.ts = ts;
+                const size_t bytes = frame.total() * frame.elemSize();
+                output.frameData.resize(bytes);
+                std::memcpy(output.frameData.data(), frame.data, bytes);
+                output.valid = true;
                 std::lock_guard<std::mutex> lock(frameMutex_);
-                frameFront_ = std::move(fData);
+                frameFront_ = std::move(output);
                 newFrameReady_.store(true);
-            }
-        });
+            });
+    }
 
-    // ── CD event callback ──────────────────────────────────────────────
-    //    • Feed events to PeriodicFrameGenerationAlgorithm for visualisation
-    //    • Buffer raw events for trigger-based slicing
+    slicerThread_ = std::thread(&PropheseeProcessor::slicerLoop, this);
+    if (previewEnabled_) {
+        previewThread_ = std::thread(&PropheseeProcessor::previewLoop, this);
+    }
+
     cam_.cd().add_callback(
-        [this, &frameGen](const Metavision::EventCD *begin,
-                          const Metavision::EventCD *end) {
+        [this](const Metavision::EventCD *begin,
+               const Metavision::EventCD *end) {
             const int64_t callbackStartUs = steadyNowUs();
             const int64_t callbackHostReceiptUs = callbackStartUs;
             const uint64_t batchEventCount = static_cast<uint64_t>(end - begin);
-
-            // 1) Feed to frame generator
-            frameGen.process_events(begin, end);
-
-            // 2) Buffer for trigger slicing (only after first trigger)
-            if (triggerActive_) {
-                for (auto it = begin; it != end; ++it) {
-                    eventBuffer_.push_back({
-                        static_cast<uint16_t>(it->x),
-                        static_cast<uint16_t>(it->y),
-                        static_cast<int16_t>(it->p),
-                        static_cast<int64_t>(it->t)
-                    });
-                }
-            }
-
-            publishEventBufferStats();
-
-            // Publish callback/source diagnostics only after all hot-path work
-            // is complete, so callbackDuration measures the real callback cost.
-            cdBatchCount_.fetch_add(1, std::memory_order_relaxed);
-            cdEventCount_.fetch_add(batchEventCount, std::memory_order_relaxed);
-            latestCdHostReceiptUs_.store(callbackHostReceiptUs, std::memory_order_relaxed);
+            bool droppedThisCallback = false;
 
             if (batchEventCount > 0) {
                 const int64_t firstTs = static_cast<int64_t>(begin->t);
@@ -258,189 +566,148 @@ void PropheseeProcessor::processingLoop() {
                 latestCdFirstTs_.store(firstTs, std::memory_order_relaxed);
                 latestCdLastTs_.store(lastTs, std::memory_order_relaxed);
 
+                std::lock_guard<std::mutex> lock(inputMutex_);
+                const Metavision::EventCD *cursor = begin;
+                while (cursor != end) {
+                    if (!fillingChunk_) {
+                        fillingChunk_ = acquireChunkLocked();
+                        while (!fillingChunk_ &&
+                               dropOldestCdChunkLocked(EventDropReason::CdQueueOverflow)) {
+                            fillingChunk_ = acquireChunkLocked();
+                        }
+                    }
+
+                    if (!fillingChunk_) {
+                        const uint64_t dropped = static_cast<uint64_t>(end - cursor);
+                        appendGapAtTailLocked(static_cast<int64_t>(cursor->t), lastTs,
+                                              dropped,
+                                              EventDropReason::ChunkPoolExhausted);
+                        cdDroppedEventCount_.fetch_add(dropped, std::memory_order_relaxed);
+                        droppedThisCallback = true;
+                        break;
+                    }
+
+                    const size_t available = CD_CHUNK_EVENT_CAPACITY
+                                           - fillingChunk_->events.size();
+                    const size_t take = std::min<size_t>(
+                        available, static_cast<size_t>(end - cursor));
+                    fillingChunk_->events.insert(fillingChunk_->events.end(),
+                                                 cursor, cursor + take);
+                    cursor += take;
+                    if (fillingChunk_->events.size() >= CD_CHUNK_EVENT_CAPACITY) {
+                        sealFillingChunkLocked();
+                    }
+                }
+
                 if (!sourceLagBaselineReady_) {
                     sourceLagBaselineReady_ = true;
                     sourceLagBaseHostReceiptUs_ = callbackHostReceiptUs;
                     sourceLagBaseEventTs_ = lastTs;
                 }
-                const int64_t hostElapsedUs = callbackHostReceiptUs - sourceLagBaseHostReceiptUs_;
-                const int64_t eventElapsedUs = lastTs - sourceLagBaseEventTs_;
-                sourceLagGrowthUs_.store(hostElapsedUs - eventElapsedUs,
-                                         std::memory_order_relaxed);
+                sourceLagGrowthUs_.store(
+                    (callbackHostReceiptUs - sourceLagBaseHostReceiptUs_)
+                    - (lastTs - sourceLagBaseEventTs_),
+                    std::memory_order_relaxed);
             }
 
-            const int64_t callbackDurationUs = steadyNowUs() - callbackStartUs;
-            latestCdCallbackDurationUs_.store(callbackDurationUs, std::memory_order_relaxed);
+            if (droppedThisCallback) {
+                cdBatchDropCount_.fetch_add(1, std::memory_order_relaxed);
+                slicerCv_.notify_one();
+            }
+            cdBatchCount_.fetch_add(1, std::memory_order_relaxed);
+            cdEventCount_.fetch_add(batchEventCount, std::memory_order_relaxed);
+            latestCdHostReceiptUs_.store(callbackHostReceiptUs, std::memory_order_relaxed);
+
+            const int64_t durationUs = steadyNowUs() - callbackStartUs;
+            latestCdCallbackDurationUs_.store(durationUs, std::memory_order_relaxed);
             cdCallbackDurationTotalUs_.fetch_add(
-                static_cast<uint64_t>(std::max<int64_t>(0, callbackDurationUs)),
+                static_cast<uint64_t>(std::max<int64_t>(0, durationUs)),
                 std::memory_order_relaxed);
-            updateAtomicMax(cdCallbackDurationWindowMaxUs_, callbackDurationUs);
+            updateAtomicMax(cdCallbackDurationWindowMaxUs_, durationUs);
             for (size_t i = 0; i < CALLBACK_DURATION_BOUNDS_US.size(); ++i) {
-                if (callbackDurationUs <= CALLBACK_DURATION_BOUNDS_US[i]) {
-                    cdCallbackDurationHistogram_[i].fetch_add(1, std::memory_order_relaxed);
+                if (durationUs <= CALLBACK_DURATION_BOUNDS_US[i]) {
+                    cdCallbackDurationHistogram_[i].fetch_add(1,
+                                                              std::memory_order_relaxed);
                     break;
                 }
             }
         });
 
-    // ── External-trigger callback ──────────────────────────────────────
-    //    Mirrors the Python trigger-slicing logic:
-    //      - First rising edge → set active, record timestamp
-    //      - Subsequent rising edges → flush buffer as a complete slice,
-    //        reset buffer for the next interval
     cam_.ext_trigger().add_callback(
         [this](const Metavision::EventExtTrigger *begin,
                const Metavision::EventExtTrigger *end) {
+            const int64_t callbackStartUs = steadyNowUs();
             for (auto it = begin; it != end; ++it) {
-                if (it->p != 1) continue;   // only rising edges
+                if (it->p != 1) continue;
 
-                int64_t currentTrigTs = static_cast<int64_t>(it->t);
-                const int64_t currentTriggerHostReceiptUs = steadyNowUs();
-                
-                // @code-review: maybe a crucial part!!!
-                // ── Minimum-interval filter ─────────────────────────
-                //    Reject triggers that arrive less than MIN_TRIGGER_INTERVAL_US
-                //    after the last accepted trigger.  This eliminates
-                //    spurious double-triggers (bounce, dual-edge, etc.)
-                // 过滤小于 20ms 的 trigger，避免重复触发
-                if (triggerActive_ &&
-                    (currentTrigTs - lastTriggerTs_) < MIN_TRIGGER_INTERVAL_US) {
-                    trigRejected_++;
-                    continue;  // skip this trigger
+                const int64_t timestampUs = static_cast<int64_t>(it->t);
+                const int64_t hostReceiptUs = steadyNowUs();
+                uint64_t acceptedSeq = 0;
+                bool firstTrigger = false;
+
+                {
+                    std::lock_guard<std::mutex> lock(inputMutex_);
+                    if (producerTriggerActive_ &&
+                        timestampUs - producerLastTriggerTs_ < MIN_TRIGGER_INTERVAL_US) {
+                        trigRejected_.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+
+                    firstTrigger = !producerTriggerActive_;
+                    if (producerTriggerActive_) {
+                        const int64_t intervalUs = timestampUs - producerLastTriggerTs_;
+                        const uint64_t periods = static_cast<uint64_t>(std::max<int64_t>(
+                            1, std::llround(static_cast<double>(intervalUs) /
+                                            EXPECTED_TRIGGER_INTERVAL_US)));
+                        latestTriggerIntervalUs_.store(intervalUs,
+                                                       std::memory_order_relaxed);
+                        latestTriggerEstimatedPeriods_.store(periods,
+                                                              std::memory_order_relaxed);
+                        if (periods > 1) {
+                            triggerGapCount_.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+
+                    acceptedSeq = trigAccepted_.fetch_add(1,
+                                                          std::memory_order_relaxed) + 1;
+                    producerTriggerActive_ = true;
+                    producerLastTriggerTs_ = timestampUs;
+                    latestTriggerTs_.store(timestampUs, std::memory_order_relaxed);
+                    latestTriggerHostReceiptUs_.store(hostReceiptUs,
+                                                       std::memory_order_relaxed);
+
+                    // Seal all CD data received before this marker. The marker
+                    // itself is tiny and is never removed by CD shedding.
+                    sealFillingChunkLocked();
+                    SlicerInput markerInput;
+                    markerInput.type = SlicerInput::Type::Trigger;
+                    markerInput.trigger = {timestampUs, hostReceiptUs, acceptedSeq};
+                    slicerInputQueue_.push_back(std::move(markerInput));
                 }
+                slicerCv_.notify_one();
 
-                const uint64_t acceptedSeq = trigAccepted_.fetch_add(1) + 1;
                 if (acceptedSeq <= 12) {
-                    Log::info("Prophesee", "Trigger accepted #" + std::to_string(acceptedSeq)
-                              + " ts=" + std::to_string(currentTrigTs) + " us"
-                              + " active=" + std::to_string(triggerActive_ ? 1 : 0));
+                    Log::info("Prophesee", "Trigger accepted #"
+                              + std::to_string(acceptedSeq)
+                              + " ts=" + std::to_string(timestampUs) + " us"
+                              + " first=" + std::to_string(firstTrigger ? 1 : 0));
                 }
-                // @code-review: here the triggerActive_ design indicates that
-                //    the trigger can only be activated once, so do not test the case where
-                //    the trigger is deactivated and then reactivated for now.
-                //    For future extension, this restarting mechanism can be used to improve the robustness of the system
-                //    But for now, it is not essential for our system.
-                if (!triggerActive_) {
-                    // ── First trigger activation ───────────────────────
-                    triggerActive_ = true;
-                    lastTriggerTs_ = currentTrigTs;
-                    lastTriggerHostReceiptUs_ = currentTriggerHostReceiptUs;
-
-                    // Any events in the buffer that are AFTER the trigger
-                    // belong to the first slice interval → keep them.
-                    // Events before → discard.
-                    auto keep = std::remove_if(
-                        eventBuffer_.begin(), eventBuffer_.end(),
-                        [currentTrigTs](const CdEvent &e) {
-                            return e.t <= currentTrigTs;
-                        });
-                    eventBuffer_.erase(keep, eventBuffer_.end());
-                    publishEventBufferStats();
-
-                    Log::info("Prophesee", "First trigger at " + std::to_string(currentTrigTs) + " us");
-                } else {
-                    const int64_t triggerIntervalUs = currentTrigTs - lastTriggerTs_;
-                    const uint64_t estimatedPeriods = static_cast<uint64_t>(std::max<int64_t>(
-                        1, std::llround(static_cast<double>(triggerIntervalUs) /
-                                        EXPECTED_TRIGGER_INTERVAL_US)));
-                    latestTriggerIntervalUs_.store(triggerIntervalUs, std::memory_order_relaxed);
-                    latestTriggerEstimatedPeriods_.store(estimatedPeriods, std::memory_order_relaxed);
-                    if (estimatedPeriods > 1) {
-                        triggerGapCount_.fetch_add(1, std::memory_order_relaxed);
-                    }
-
-                    // ── Subsequent trigger → slice the buffered events ──
-                    // Partition: events with t <= currentTrigTs go into
-                    // this slice; the rest stay for the next one.
-                    std::vector<CdEvent> sliceEvents;
-                    std::vector<CdEvent> remaining;
-                    sliceEvents.reserve(eventBuffer_.size());
-
-                    for (auto &ev : eventBuffer_) {
-                        if (ev.t <= currentTrigTs) {
-                            sliceEvents.push_back(ev);
-                        } else {
-                            remaining.push_back(ev);
-                        }
-                    }
-                    eventBuffer_ = std::move(remaining);
-                    publishEventBufferStats();
-
-                    // Publish slice
-                    if (!sliceEvents.empty()) {
-                        const size_t sliceEventCount = sliceEvents.size();
-                        EventSliceData slice;
-                        slice.events  = std::move(sliceEvents);
-                        slice.startTs = lastTriggerTs_;
-                        slice.endTs   = currentTrigTs;
-                        slice.triggerStartSeq = acceptedSeq - 1;
-                        slice.triggerEndSeq = acceptedSeq;
-                        slice.triggerStartHostReceiptUs = lastTriggerHostReceiptUs_;
-                        slice.triggerEndHostReceiptUs = currentTriggerHostReceiptUs;
-                        slice.valid   = true;
-                        const int64_t sliceStartTs = slice.startTs;
-                        const int64_t sliceEndTs = slice.endTs;
-                        const uint64_t sliceSeq = slicesProduced_.fetch_add(1) + 1;
-                        slice.sliceSeq = sliceSeq;
-
-                        {
-                            std::lock_guard<std::mutex> lock(sliceMutex_);
-                            if (sliceQueue_.size() >= MAX_SLICE_QUEUE) {
-                                const uint64_t droppedEvents = static_cast<uint64_t>(
-                                    sliceQueue_.front().events.size());
-                                sliceQueueEventCount_.fetch_sub(droppedEvents,
-                                                                std::memory_order_relaxed);
-                                sliceQueueBytes_.fetch_sub(droppedEvents * sizeof(CdEvent),
-                                                           std::memory_order_relaxed);
-                                sliceQueue_.pop_front();  // drop oldest
-                                sliceQueueDropCount_.fetch_add(1, std::memory_order_relaxed);
-                            }
-                            const uint64_t queuedEvents = static_cast<uint64_t>(slice.events.size());
-                            sliceQueue_.push_back(std::move(slice));
-                            sliceQueueEventCount_.fetch_add(queuedEvents,
-                                                            std::memory_order_relaxed);
-                            const uint64_t newBytes = sliceQueueBytes_.fetch_add(
-                                queuedEvents * sizeof(CdEvent), std::memory_order_relaxed)
-                                + queuedEvents * sizeof(CdEvent);
-                            updateAtomicMax(sliceQueuePeakBytes_, newBytes);
-                        }
-                        // if (sliceSeq <= 12) {
-                        //     Log::info("Prophesee", "Slice produced #" + std::to_string(sliceSeq)
-                        //               + " trigger_seq=" + std::to_string(acceptedSeq - 1)
-                        //               + "->" + std::to_string(acceptedSeq)
-                        //               + " start=" + std::to_string(sliceStartTs)
-                        //               + " end=" + std::to_string(sliceEndTs)
-                        //               + " dt=" + std::to_string(sliceEndTs - sliceStartTs)
-                        //               + " us events=" + std::to_string(sliceEventCount));
-                        // }
-                    } else {
-                        // if (acceptedSeq <= 12) {
-                        //     Log::info("Prophesee", "Empty slice skipped trigger_seq="
-                        //               + std::to_string(acceptedSeq - 1)
-                        //               + "->" + std::to_string(acceptedSeq)
-                        //               + " start=" + std::to_string(lastTriggerTs_)
-                        //               + " end=" + std::to_string(currentTrigTs)
-                        //               + " dt=" + std::to_string(currentTrigTs - lastTriggerTs_) + " us");
-                        // }
-                    }
-
-                    lastTriggerTs_ = currentTrigTs;
-                    lastTriggerHostReceiptUs_ = currentTriggerHostReceiptUs;
+                if (firstTrigger) {
+                    Log::info("Prophesee", "First trigger at "
+                              + std::to_string(timestampUs) + " us");
                 }
-
-                latestTriggerTs_.store(currentTrigTs, std::memory_order_relaxed);
-                latestTriggerHostReceiptUs_.store(currentTriggerHostReceiptUs,
-                                                   std::memory_order_relaxed);
             }
+            const int64_t durationUs = steadyNowUs() - callbackStartUs;
+            latestTriggerCallbackDurationUs_.store(durationUs,
+                                                    std::memory_order_relaxed);
+            updateAtomicMax(triggerCallbackWindowMaxUs_, durationUs);
         });
 
-    // ── Start the camera streaming ─────────────────────────────────────
     cam_.start();
     Log::info("Prophesee", "Camera streaming started.");
 
-    // ── Callback-derived rate and backlog monitoring ───────────────────
-    auto     fpsStart   = std::chrono::steady_clock::now();
-    constexpr double FPS_LOG_INTERVAL_SEC = 5.0;
+    auto monitorStart = std::chrono::steady_clock::now();
+    constexpr double MONITOR_INTERVAL_SEC = 5.0;
     uint64_t previousBatchCount = cdBatchCount_.load();
     uint64_t previousEventCount = cdEventCount_.load();
     uint64_t previousSliceCount = slicesProduced_.load();
@@ -448,163 +715,202 @@ void PropheseeProcessor::processingLoop() {
     uint64_t previousRejectedTriggers = trigRejected_.load();
     uint64_t previousTriggerGaps = triggerGapCount_.load();
     uint64_t previousSliceDrops = sliceQueueDropCount_.load();
+    uint64_t previousCdSheds = cdQueueShedCount_.load();
+    uint64_t previousDroppedEvents = cdDroppedEventCount_.load();
+    uint64_t previousIncompleteSlices = incompleteSlicesProduced_.load();
+    uint64_t previousPreviewDrops = previewDropCount_.load();
     uint64_t previousCallbackDurationTotalUs = cdCallbackDurationTotalUs_.load();
     std::array<uint64_t, CALLBACK_DURATION_BOUNDS_US.size()> previousHistogram{};
     for (size_t i = 0; i < previousHistogram.size(); ++i) {
         previousHistogram[i] = cdCallbackDurationHistogram_[i].load();
     }
 
-    // ── Spin while running ─────────────────────────────────────────────
     while (!stopRequested_.load() && cam_.is_running()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto now = std::chrono::steady_clock::now();
+        const double elapsed = std::chrono::duration<double>(now - monitorStart).count();
+        if (elapsed < MONITOR_INTERVAL_SEC) continue;
 
-        auto now = std::chrono::steady_clock::now();
-        double elapsed = std::chrono::duration<double>(now - fpsStart).count();
-        if (elapsed >= FPS_LOG_INTERVAL_SEC) {
-            const uint64_t batchCount = cdBatchCount_.load();
-            const uint64_t eventCount = cdEventCount_.load();
-            const uint64_t sliceCount = slicesProduced_.load();
-            const uint64_t acceptedTriggers = trigAccepted_.load();
-            const uint64_t rejectedTriggers = trigRejected_.load();
-            const uint64_t triggerGaps = triggerGapCount_.load();
-            const uint64_t sliceDrops = sliceQueueDropCount_.load();
-            const uint64_t callbackDurationTotalUs = cdCallbackDurationTotalUs_.load();
+        const uint64_t batchCount = cdBatchCount_.load();
+        const uint64_t eventCount = cdEventCount_.load();
+        const uint64_t sliceCount = slicesProduced_.load();
+        const uint64_t acceptedTriggers = trigAccepted_.load();
+        const uint64_t rejectedTriggers = trigRejected_.load();
+        const uint64_t triggerGaps = triggerGapCount_.load();
+        const uint64_t sliceDrops = sliceQueueDropCount_.load();
+        const uint64_t cdSheds = cdQueueShedCount_.load();
+        const uint64_t droppedEvents = cdDroppedEventCount_.load();
+        const uint64_t incompleteSlices = incompleteSlicesProduced_.load();
+        const uint64_t previewDrops = previewDropCount_.load();
+        const uint64_t callbackDurationTotalUs = cdCallbackDurationTotalUs_.load();
 
-            const uint64_t windowBatches = batchCount - previousBatchCount;
-            const uint64_t windowEvents = eventCount - previousEventCount;
-            const uint64_t windowSlices = sliceCount - previousSliceCount;
-            const uint64_t windowAcceptedTriggers = acceptedTriggers - previousAcceptedTriggers;
-            const uint64_t windowRejectedTriggers = rejectedTriggers - previousRejectedTriggers;
-            const uint64_t windowTriggerGaps = triggerGaps - previousTriggerGaps;
-            const uint64_t windowSliceDrops = sliceDrops - previousSliceDrops;
-            const uint64_t windowCallbackDurationUs =
-                callbackDurationTotalUs - previousCallbackDurationTotalUs;
+        const uint64_t windowBatches = batchCount - previousBatchCount;
+        const uint64_t windowEvents = eventCount - previousEventCount;
+        const uint64_t windowSlices = sliceCount - previousSliceCount;
+        const uint64_t windowTriggers = acceptedTriggers - previousAcceptedTriggers;
+        const uint64_t windowRejected = rejectedTriggers - previousRejectedTriggers;
+        const uint64_t windowTriggerGaps = triggerGaps - previousTriggerGaps;
+        const uint64_t windowSliceDrops = sliceDrops - previousSliceDrops;
+        const uint64_t windowCdSheds = cdSheds - previousCdSheds;
+        const uint64_t windowDroppedEvents = droppedEvents - previousDroppedEvents;
+        const uint64_t windowIncomplete = incompleteSlices - previousIncompleteSlices;
+        const uint64_t windowPreviewDrops = previewDrops - previousPreviewDrops;
+        const uint64_t windowCallbackUs = callbackDurationTotalUs
+                                        - previousCallbackDurationTotalUs;
 
-            evsFps_.store(windowSlices / elapsed);
-            eventRate_.store(windowEvents / elapsed);
+        evsFps_.store(windowSlices / elapsed);
+        eventRate_.store(windowEvents / elapsed);
 
-            std::array<uint64_t, CALLBACK_DURATION_BOUNDS_US.size()> histogramDelta{};
-            for (size_t i = 0; i < histogramDelta.size(); ++i) {
-                const uint64_t current = cdCallbackDurationHistogram_[i].load();
-                histogramDelta[i] = current - previousHistogram[i];
-                previousHistogram[i] = current;
-            }
-            const int64_t callbackMaxUs = cdCallbackDurationWindowMaxUs_.exchange(0);
-            const double callbackAverageUs = windowBatches == 0 ? 0.0 :
-                static_cast<double>(windowCallbackDurationUs) / windowBatches;
-            const int64_t callbackP95Us = histogramPercentile(
-                histogramDelta, CALLBACK_DURATION_BOUNDS_US, 0.95, callbackMaxUs);
-            const int64_t callbackP99Us = histogramPercentile(
-                histogramDelta, CALLBACK_DURATION_BOUNDS_US, 0.99, callbackMaxUs);
-
-            const int64_t sourceLagUs = sourceLagGrowthUs_.load();
-            const double sourceLagFrames = static_cast<double>(sourceLagUs) /
-                                           EXPECTED_TRIGGER_INTERVAL_US;
-            std::string lagLevel = "NORMAL";
-            if (sourceLagUs > 5 * EXPECTED_TRIGGER_INTERVAL_US || windowSliceDrops > 0) {
-                lagLevel = "OVERLOAD";
-            } else if (sourceLagUs > 2 * EXPECTED_TRIGGER_INTERVAL_US) {
-                lagLevel = "WARNING";
-            } else if (sourceLagUs >= EXPECTED_TRIGGER_INTERVAL_US) {
-                lagLevel = "TRANSITION";
-            }
-
-            Log::LogBlock blk("Event Source Monitor");
-            blk.section("CD callback")
-               .kv("Batches total/window", std::to_string(batchCount) + "/" +
-                                            std::to_string(windowBatches))
-               .kvf("Batch rate", windowBatches / elapsed, 1, " /s")
-               .kv("Events total/window", std::to_string(eventCount) + "/" +
-                                           std::to_string(windowEvents))
-               .kvf("Events per batch", windowBatches == 0 ? 0.0 :
-                                             static_cast<double>(windowEvents) / windowBatches,
-                                             1)
-               .kvf("Event rate", eventRate_.load() / 1e6, 3, " Mev/s")
-               .kv("Latest ts range", std::to_string(latestCdFirstTs_.load()) + ".." +
-                                      std::to_string(latestCdLastTs_.load()) + " us")
-               .kv("Latest host receipt", latestCdHostReceiptUs_.load(), " us")
-               .kvf("Callback avg", callbackAverageUs, 1, " us")
-               .kv("Callback p95/p99", std::to_string(callbackP95Us) + "/" +
-                                           std::to_string(callbackP99Us) + " us")
-               .kv("Callback latest/max", std::to_string(latestCdCallbackDurationUs_.load()) +
-                                             "/" + std::to_string(callbackMaxUs) + " us")
-               .section("Source/trigger")
-               .kv("Lag level", lagLevel)
-               .kv("SDK/callback lag", std::to_string(sourceLagUs) + " us (" +
-                                      std::to_string(sourceLagFrames) + " frames)")
-               .kv("Triggers total/window", std::to_string(acceptedTriggers) + "/" +
-                                               std::to_string(windowAcceptedTriggers))
-               .kv("Rejected total/window", std::to_string(rejectedTriggers) + "/" +
-                                              std::to_string(windowRejectedTriggers))
-               .kv("Latest trigger ts", latestTriggerTs_.load(), " us")
-               .kv("Trigger host receipt", latestTriggerHostReceiptUs_.load(), " us")
-               .kv("Interval/periods", std::to_string(latestTriggerIntervalUs_.load()) +
-                                         " us / " +
-                                         std::to_string(latestTriggerEstimatedPeriods_.load()))
-               .kv("Trigger gaps total/window", std::to_string(triggerGaps) + "/" +
-                                                  std::to_string(windowTriggerGaps))
-               .section("Buffers/drops")
-               .kv("Event buffer events", eventBufferCount_.load())
-               .kv("Event buffer capacity", eventBufferCapacity_.load())
-               .kv("Event buffer coverage", eventBufferCoverageUs_.load(), " us")
-               .kv("Event bytes/capacity", std::to_string(eventBufferBytes_.load()) + "/" +
-                                             std::to_string(eventBufferCapacityBytes_.load()))
-               .kv("Event peak bytes", eventBufferPeakBytes_.load())
-               .kv("Slice queue slices", sliceQueueSize())
-               .kv("Slice queue events", sliceQueueEventCount_.load())
-               .kv("Slice bytes/peak", std::to_string(sliceQueueBytes_.load()) + "/" +
-                                         std::to_string(sliceQueuePeakBytes_.load()))
-               .kv("CD active drops", cdBatchDropCount_.load())
-               .kv("Slice drops total/window", std::to_string(sliceDrops) + "/" +
-                                                std::to_string(windowSliceDrops));
-            Log::banner(blk.title(), blk.body(), 78);
-
-            // Warning output is deliberately limited to this five-second
-            // monitor cadence so overload evidence cannot create a log storm.
-            if (lagLevel == "OVERLOAD") {
-                Log::warn("Prophesee", "Event source overload evidence: lag="
-                          + std::to_string(sourceLagUs) + " us, slice_queue_drops_window="
-                          + std::to_string(windowSliceDrops)
-                          + ". Phase A records evidence only; shedding is not enabled yet.");
-            } else if (lagLevel == "WARNING") {
-                Log::warn("Prophesee", "Event source lag warning: "
-                          + std::to_string(sourceLagUs) + " us ("
-                          + std::to_string(sourceLagFrames) + " frames).");
-            }
-            if (windowTriggerGaps > 0) {
-                Log::warn("Prophesee", "Observed " + std::to_string(windowTriggerGaps)
-                          + " trigger interval(s) spanning multiple expected periods.");
-            }
-            if (callbackMaxUs > EXPECTED_TRIGGER_INTERVAL_US) {
-                Log::warn("Prophesee", "CD callback exceeded one frame period: max="
-                          + std::to_string(callbackMaxUs) + " us.");
-            }
-
-            previousBatchCount = batchCount;
-            previousEventCount = eventCount;
-            previousSliceCount = sliceCount;
-            previousAcceptedTriggers = acceptedTriggers;
-            previousRejectedTriggers = rejectedTriggers;
-            previousTriggerGaps = triggerGaps;
-            previousSliceDrops = sliceDrops;
-            previousCallbackDurationTotalUs = callbackDurationTotalUs;
-            fpsStart   = now;
+        std::array<uint64_t, CALLBACK_DURATION_BOUNDS_US.size()> histogramDelta{};
+        for (size_t i = 0; i < histogramDelta.size(); ++i) {
+            const uint64_t current = cdCallbackDurationHistogram_[i].load();
+            histogramDelta[i] = current - previousHistogram[i];
+            previousHistogram[i] = current;
         }
+        const int64_t callbackMaxUs = cdCallbackDurationWindowMaxUs_.exchange(0);
+        const int64_t triggerCallbackMaxUs = triggerCallbackWindowMaxUs_.exchange(0);
+        const double callbackAverageUs = windowBatches == 0 ? 0.0
+            : static_cast<double>(windowCallbackUs) / windowBatches;
+        const int64_t callbackP95Us = histogramPercentile(
+            histogramDelta, CALLBACK_DURATION_BOUNDS_US, 0.95, callbackMaxUs);
+        const int64_t callbackP99Us = histogramPercentile(
+            histogramDelta, CALLBACK_DURATION_BOUNDS_US, 0.99, callbackMaxUs);
+
+        const int64_t sourceLagUs = sourceLagGrowthUs_.load();
+        const double sourceLagFrames = static_cast<double>(sourceLagUs)
+                                     / EXPECTED_TRIGGER_INTERVAL_US;
+        std::string lagLevel = "NORMAL";
+        if (sourceLagUs > 5 * EXPECTED_TRIGGER_INTERVAL_US ||
+            windowCdSheds > 0 || windowSliceDrops > 0) {
+            lagLevel = "OVERLOAD";
+        } else if (sourceLagUs > 2 * EXPECTED_TRIGGER_INTERVAL_US) {
+            lagLevel = "WARNING";
+        } else if (sourceLagUs >= EXPECTED_TRIGGER_INTERVAL_US) {
+            lagLevel = "TRANSITION";
+        }
+
+        Log::LogBlock block("Event Source Monitor");
+        block.section("CD callback")
+             .kv("Batches total/window", std::to_string(batchCount) + "/"
+                                            + std::to_string(windowBatches))
+             .kvf("Batch rate", windowBatches / elapsed, 1, " /s")
+             .kv("Events total/window", std::to_string(eventCount) + "/"
+                                           + std::to_string(windowEvents))
+             .kvf("Events per batch", windowBatches == 0 ? 0.0
+                    : static_cast<double>(windowEvents) / windowBatches, 1)
+             .kvf("Event rate", eventRate_.load() / 1e6, 3, " Mev/s")
+             .kv("Latest ts range", std::to_string(latestCdFirstTs_.load()) + ".."
+                                      + std::to_string(latestCdLastTs_.load()) + " us")
+             .kvf("Callback avg", callbackAverageUs, 1, " us")
+             .kv("Callback p95/p99", std::to_string(callbackP95Us) + "/"
+                                          + std::to_string(callbackP99Us) + " us")
+             .kv("Callback latest/max", std::to_string(latestCdCallbackDurationUs_.load())
+                                            + "/" + std::to_string(callbackMaxUs) + " us")
+             .section("Source/trigger")
+             .kv("Lag level", lagLevel)
+             .kv("SDK/callback lag", std::to_string(sourceLagUs) + " us ("
+                                      + std::to_string(sourceLagFrames) + " frames)")
+             .kv("Triggers total/window", std::to_string(acceptedTriggers) + "/"
+                                              + std::to_string(windowTriggers))
+             .kv("Rejected total/window", std::to_string(rejectedTriggers) + "/"
+                                             + std::to_string(windowRejected))
+             .kv("Latest trigger ts", latestTriggerTs_.load(), " us")
+             .kv("Interval/periods", std::to_string(latestTriggerIntervalUs_.load())
+                                        + " us / "
+                                        + std::to_string(latestTriggerEstimatedPeriods_.load()))
+             .kv("Trigger callback last/max",
+                 std::to_string(latestTriggerCallbackDurationUs_.load()) + "/"
+                 + std::to_string(triggerCallbackMaxUs) + " us")
+             .kv("Trigger gaps total/window", std::to_string(triggerGaps) + "/"
+                                                 + std::to_string(windowTriggerGaps))
+             .section("Bounded pipeline")
+             .kv("CD queue chunks/events", std::to_string(cdQueueChunkCount_.load())
+                                              + "/" + std::to_string(cdQueueEventCount_.load()))
+             .kv("CD queue bytes/peak", std::to_string(cdQueueBytes_.load()) + "/"
+                                           + std::to_string(cdQueuePeakBytes_.load()))
+             .kv("CD sheds total/window", std::to_string(cdSheds) + "/"
+                                           + std::to_string(windowCdSheds))
+             .kv("CD dropped ev window", windowDroppedEvents)
+             .kv("Slicer buffer events", eventBufferCount_.load())
+             .kv("Slicer buffer coverage", eventBufferCoverageUs_.load(), " us")
+             .kv("Slicer bytes/peak", std::to_string(eventBufferBytes_.load()) + "/"
+                                        + std::to_string(eventBufferPeakBytes_.load()))
+             .kv("Slices total/window", std::to_string(sliceCount) + "/"
+                                          + std::to_string(windowSlices))
+             .kv("Incomplete total/window", std::to_string(incompleteSlices) + "/"
+                                              + std::to_string(windowIncomplete))
+             .kv("Slice queue slices", sliceQueueSize())
+             .kv("Slice bytes/peak", std::to_string(sliceQueueBytes_.load()) + "/"
+                                        + std::to_string(sliceQueuePeakBytes_.load()))
+             .kv("Slice drops total/window", std::to_string(sliceDrops) + "/"
+                                              + std::to_string(windowSliceDrops))
+             .kv("Preview drops total/window", std::to_string(previewDrops) + "/"
+                                                + std::to_string(windowPreviewDrops));
+        Log::banner(block.title(), block.body(), 78);
+
+        if (lagLevel == "OVERLOAD") {
+            Log::warn("Prophesee", "Event overload: lag="
+                      + std::to_string(sourceLagUs) + " us, cd_sheds_window="
+                      + std::to_string(windowCdSheds) + ", slice_drops_window="
+                      + std::to_string(windowSliceDrops) + ".");
+        } else if (lagLevel == "WARNING") {
+            Log::warn("Prophesee", "Event source lag warning: "
+                      + std::to_string(sourceLagUs) + " us ("
+                      + std::to_string(sourceLagFrames) + " frames).");
+        }
+        if (windowTriggerGaps > 0) {
+            Log::warn("Prophesee", "Observed " + std::to_string(windowTriggerGaps)
+                      + " trigger interval(s) spanning multiple expected periods.");
+        }
+
+        previousBatchCount = batchCount;
+        previousEventCount = eventCount;
+        previousSliceCount = sliceCount;
+        previousAcceptedTriggers = acceptedTriggers;
+        previousRejectedTriggers = rejectedTriggers;
+        previousTriggerGaps = triggerGaps;
+        previousSliceDrops = sliceDrops;
+        previousCdSheds = cdSheds;
+        previousDroppedEvents = droppedEvents;
+        previousIncompleteSlices = incompleteSlices;
+        previousPreviewDrops = previewDrops;
+        previousCallbackDurationTotalUs = callbackDurationTotalUs;
+        monitorStart = now;
     }
 
-    // ── Cleanup ────────────────────────────────────────────────────────
     cam_.stop();
+    pipelineStopRequested_.store(true);
+    slicerCv_.notify_all();
+    previewCv_.notify_all();
+    if (slicerThread_.joinable()) slicerThread_.join();
+    if (previewThread_.joinable()) previewThread_.join();
+    frameGenerator_.reset();
+
+    {
+        std::lock_guard<std::mutex> lock(inputMutex_);
+        fillingChunk_.reset();
+        slicerInputQueue_.clear();
+        previewQueue_.clear();
+        queuedCdChunkCount_ = 0;
+        queuedCdEventCount_ = 0;
+        publishCdQueueStatsLocked();
+    }
+
     Log::info("Prophesee", "Final event diagnostics: cd_batches="
               + std::to_string(cdBatchCount_.load())
               + " cd_events=" + std::to_string(cdEventCount_.load())
-              + " active_cd_drops=" + std::to_string(cdBatchDropCount_.load())
+              + " cd_sheds=" + std::to_string(cdQueueShedCount_.load())
+              + " cd_dropped_events=" + std::to_string(cdDroppedEventCount_.load())
               + " triggers_accepted=" + std::to_string(trigAccepted_.load())
               + " triggers_rejected=" + std::to_string(trigRejected_.load())
               + " trigger_gaps=" + std::to_string(triggerGapCount_.load())
               + " slices=" + std::to_string(slicesProduced_.load())
+              + " incomplete_slices=" + std::to_string(incompleteSlicesProduced_.load())
               + " slice_queue_drops=" + std::to_string(sliceQueueDropCount_.load())
+              + " preview_drops=" + std::to_string(previewDropCount_.load())
               + " source_lag_growth_us=" + std::to_string(sourceLagGrowthUs_.load())
-              + " event_buffer_peak_bytes=" + std::to_string(eventBufferPeakBytes_.load())
+              + " cd_queue_peak_bytes=" + std::to_string(cdQueuePeakBytes_.load())
+              + " slicer_peak_bytes=" + std::to_string(eventBufferPeakBytes_.load())
               + " slice_queue_peak_bytes=" + std::to_string(sliceQueuePeakBytes_.load()));
     Log::info("Prophesee", "Camera streaming stopped.");
 }

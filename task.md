@@ -73,6 +73,15 @@ lag_growth =
 
 注意：当前 `eventRate_`/`evsFps_` 统计会因 `newSliceReady_` 未正确消费而重复累计同一 slice，不能作为真实输入速率。
 
+### data814：阶段 A 监控确认生产端瓶颈
+
+- [x] trigger 前约 `15.8 M events/s` 时 source lag 基本为 0。
+- [x] 5 Hz blinking 阶段来源约 `16.24 M events/s`，只解码约 `27.83 trigger/s`，35 秒增加约 `2.43 s` lag。
+- [x] 10 Hz blinking 阶段来源约 `18.64 M events/s`，只解码约 `19.89 trigger/s`，45 秒增加约 `15.27 s` lag。
+- [x] 最终 source lag `19.66 s`，只保存 14 pair；保存 residual 为 `-8～+2 us`。
+- [x] Recorder 写入 14、丢弃 0，slice queue 丢弃 0，排除 Recorder 和应用层 slice queue 为本次首要瓶颈。
+- [x] trigger 激活后 CD callback 平均耗时由约 `4.6 us` 增至 `12～17 us`，当前逐事件复制和 trigger 双 vector 切分是主要新增负载。
+
 ## 修复原则
 
 - trigger、frame index、sequence 和 timestamp 周期推进量共同验证连续性。
@@ -135,14 +144,19 @@ average/p95/p99/max，内存字节数当前只统计 `CdEvent` payload，不包�
 
 ## 4. 关闭非必要 Event Preview
 
-当前 `PeriodicFrameGenerationAlgorithm` 只用于 dashboard event 图像，但即使 `--no-display` 仍在 CD callback 中处理全部事件。
+阶段 B 前，`PeriodicFrameGenerationAlgorithm` 只用于 dashboard event 图像，但即使
+`--no-display` 仍会在 CD callback 中处理全部事件；以下项目用于解除这一耦合。
 
-- [ ] 将是否生成 event preview 传入 `PropheseeProcessor`。
-- [ ] `--no-display` 时不创建 `PeriodicFrameGenerationAlgorithm`。
-- [ ] `--no-display` 时 CD callback 不调用 `frameGen.process_events()`。
-- [ ] 若需要显示，preview 只消费最新数据，允许独立丢帧。
+- [x] 将是否生成 event preview 传入 `PropheseeProcessor`。
+- [x] `--no-display` 时不创建 `PeriodicFrameGenerationAlgorithm`。
+- [x] `--no-display` 时 CD callback 不调用 `frameGen.process_events()`。
+- [x] 若需要显示，preview 只消费最新数据，允许独立丢帧。
 - [ ] 评估使用支持多线程处理的 `CDFrameGenerator`，但不能让显示阻塞采集。
 - [ ] 对比 preview 开/关时的 callback p95/p99、trigger rate 和 source lag。
+
+当前 display 模式仍保留 `PeriodicFrameGenerationAlgorithm`，但已移到独立 preview worker。
+dashboard 直接读取 preview，不再等待成功 `SyncedPair`；preview queue 只保留最新 chunk，
+其丢弃不会影响 slicer/Recorder 数据完整性。
 
 ## 5. CD Batch 有界队列与独立切片线程
 
@@ -156,28 +170,28 @@ Metavision callback
     -> SyncProcessor
 ```
 
-- [ ] CD callback 只完成轻量复制/移动、统计和入队，立即返回。
-- [ ] 不保存 SDK callback 的裸 `begin/end` 指针；事件内存必须由应用或 SDK shared buffer 持有。
-- [ ] 使用预分配 chunk/vector pool，避免每个 batch 动态分配。
-- [ ] Trigger marker 使用独立高优先级队列或与 CD batch 统一按 timestamp 排序。
-- [ ] 在独立 slicer 线程中根据 trigger timestamp 形成 slice。
-- [ ] 替换每个 trigger 都构造 `sliceEvents + remaining` 的双 vector 全量复制。
-- [ ] 评估 chunk/deque + 时间戳游标，消费完成后直接释放整块。
-- [ ] 确认 CD callback 与 trigger callback 的线程模型；若可能并发，保护共享状态。
+- [x] CD callback 只完成轻量批量复制、统计和入队，立即返回。
+- [x] 不保存 SDK callback 的裸 `begin/end` 指针；事件内存由预分配 chunk 持有。
+- [x] 使用固定的预分配 chunk/vector pool，避免为约 4～5 万个 SDK batch/s 分别分配 vector。
+- [x] Trigger marker 与 CD chunk 放入统一输入队列；CD shedding 只替换 CD chunk 为 gap marker，绝不删除 trigger。
+- [x] 在独立 slicer 线程中根据 trigger timestamp 形成 slice。
+- [x] 替换每个 trigger 都构造 `sliceEvents + remaining` 的双 vector 全量复制。
+- [x] 使用可复用 chunk；常规无未来事件时直接 move 整个 slice vector，仅复制极少量跨 trigger 尾部。
+- [x] CD/trigger callback 的共享生产状态由同一 mutex 保护，不依赖它们一定在同一线程调用。
 - [ ] 评估 Metavision `CameraStreamSlicer`；它可提供有限队列和时间/event-count 切片，但不是 trigger-to-trigger 的直接替代品。
 
 Buffer 原则：
 
 - 按覆盖时间或总字节数限制，而不是只按元素个数。
-- CD queue 初始只允许约 `100～200 ms` 数据。
-- slice queue 初始约 `5～10` 个周期，不保留数秒历史数据。
-- 队列满时必须 non-blocking，优先丢弃旧 CD batch 以追赶最新数据。
+- [x] CD queue 按 `32 MiB` payload 限制，在 20M events/s、16 bytes/event 时约为 `100 ms`。
+- [x] slice queue 限制为 10 个周期，不保留数秒历史数据。
+- [x] 队列满时 callback 不等待消费者，优先把最旧 CD chunk 替换为明确 gap。
 
 ## 6. 完整 Slice 与主动 Event Shedding
 
 默认使用完整性模式，不默认保存部分 event：
 
-- [ ] 扩展 `EventSliceData`：
+- [x] 扩展 `EventSliceData`：
 
 ```cpp
 bool complete;
@@ -187,12 +201,12 @@ uint64_t droppedEventCount;
 DropReason dropReason;
 ```
 
-- [ ] 每两个合法 trigger 始终生成一个 slice descriptor，允许 `events` 为空。
-- [ ] 只要区间内有 CD batch 丢失，标记 `complete=false`。
-- [ ] incomplete slice 默认不生成可保存 pair，并丢弃对应 RGB。
-- [ ] 记录 gap 的起止 trigger、timestamp、丢失事件数和原因。
-- [ ] 队列满时快速丢弃 batch，不能等待消费者腾出空间。
-- [ ] overload 解除后，下一完整 trigger 区间可以重新参与同步。
+- [x] 每两个合法 trigger 始终生成一个 slice descriptor，允许 `events` 为空。
+- [x] 只要区间内有 CD chunk/event 丢失，标记 `complete=false`。
+- [x] incomplete slice 不生成可保存 pair；Sync 记录后拒绝该 slice，对应 RGB 由时间连续性逻辑淘汰。
+- [x] 记录受影响 slice 的起止 trigger、timestamp、保存/丢失事件数和原因。
+- [x] 队列满时快速丢弃旧 chunk，不能等待消费者腾出空间。
+- [x] overload 解除后，下一完整 trigger 区间可以重新参与同步。
 
 完整性模式与当前逻辑不同：当前逻辑假设收到的事件完整、静默丢 slice、跳过空 slice，并可能长期处理历史数据。
 
@@ -286,10 +300,12 @@ data811 回归锚点：
 
 ### 阶段 B：降低 event callback 负载
 
-1. `--no-display` 时关闭 `PeriodicFrameGenerationAlgorithm`。
-2. 使用有界 CD batch queue。
-3. 将 trigger slicing 移至独立线程。
-4. 使用完整/incomplete slice descriptor。
+1. [x] `--no-display` 时关闭 `PeriodicFrameGenerationAlgorithm`；display 时在独立可丢帧 worker 中保留。
+2. [x] 使用预分配 chunk pool 和有界 CD queue。
+3. [x] 将 trigger slicing 移至独立线程。
+4. [x] 使用完整/incomplete slice descriptor。
+
+阶段 B 的代码实现已完成；preview on/off 的真实吞吐对比和 data814 同条件压力回归仍需上机验证。
 
 ### 阶段 C：恢复同步活性
 

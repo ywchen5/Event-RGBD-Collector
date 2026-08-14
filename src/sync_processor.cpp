@@ -287,6 +287,26 @@ void SyncProcessor::syncLoop() {
             EventSliceData tmp;
             while (prophesee_.popSlice(tmp)) {
                 if (tmp.valid) {
+                    if (!tmp.complete) {
+                        ++incompleteEventSliceCount_;
+                        ++evsDropCount_;
+                        recoveryPairsRemaining_ = RECOVERY_STABLE_PAIRS;
+                        ++incompleteEventLogCount_;
+                        if (incompleteEventLogCount_ <= 12 ||
+                            incompleteEventLogCount_ % 100 == 0) {
+                            Log::warn("Sync", "Discarding incomplete event slice #"
+                                      + std::to_string(tmp.sliceSeq)
+                                      + " trigger=" + std::to_string(tmp.triggerStartSeq)
+                                      + "->" + std::to_string(tmp.triggerEndSeq)
+                                      + " ts=" + std::to_string(tmp.startTs)
+                                      + "->" + std::to_string(tmp.endTs)
+                                      + " saved=" + std::to_string(tmp.savedEventCount)
+                                      + " dropped=" + std::to_string(tmp.droppedEventCount)
+                                      + " reason=" + eventDropReasonName(tmp.dropReason));
+                        }
+                        hasData = true;
+                        continue;
+                    }
                     if (evsBuf_.size() >= MAX_BUFFER) {
                         evsBuf_.pop_front();
                         evsDropCount_++;
@@ -488,11 +508,6 @@ void SyncProcessor::syncLoop() {
             pairCount_++;
             totalPairCount_++;
 
-            CdFrameData cdTmp;
-            if (prophesee_.getLatestFrame(cdTmp) && cdTmp.valid) {
-                pair.cdFrame = std::move(cdTmp);
-            }
-
             {
                 std::lock_guard<std::mutex> lock(pairMutex_);
                 pairFront_ = pair;
@@ -594,6 +609,7 @@ void SyncProcessor::syncLoop() {
             blk.kv("Phase OrbDrop", phaseOrbDropCount_);
             blk.kv("Phase EvsDrop", phaseEvsDropCount_);
             blk.kv("Phase rejects", phaseRejectCount_);
+            blk.kv("Incomplete Evs", incompleteEventSliceCount_);
             blk.kv("PairQueueDrop", pairQueueDropCount_.load());
 
             if (orbBuf_.size() > MAX_LEAD || evsBuf_.size() > MAX_LEAD) {

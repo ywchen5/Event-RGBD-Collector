@@ -377,9 +377,11 @@ int main(int argc, char *argv[]) {
 
     try {
         if (!rawFile.empty()) {
-            prophesee = std::make_unique<PropheseeProcessor>(33000, rawFile);
+            prophesee = std::make_unique<PropheseeProcessor>(33000, rawFile,
+                                                             displayEnabled);
         } else {
-            prophesee = std::make_unique<PropheseeProcessor>();
+            prophesee = std::make_unique<PropheseeProcessor>(33000, "",
+                                                             displayEnabled);
         }
         prophesee->start();  // launches the processing thread
         hasEventCam = true;
@@ -508,11 +510,6 @@ int main(int argc, char *argv[]) {
             }
 
             if (displayEnabled && hasDisplayPair) {
-                cv::Mat evFrame = cdFrameToMat(displayPair.cdFrame);
-                if (!evFrame.empty()) {
-                    cv::resize(evFrame, panelEvent, cv::Size(PANEL_W, PANEL_H));
-                }
-
                 cv::Mat rgb = decodeColor(displayPair.orbbec);
                 if (!rgb.empty()) {
                     cv::resize(rgb, panelRGB, cv::Size(PANEL_W, PANEL_H));
@@ -540,6 +537,19 @@ int main(int argc, char *argv[]) {
                     if (!depthJet.empty()) {
                         cv::resize(depthJet, panelDepth, cv::Size(PANEL_W, PANEL_H));
                     }
+                }
+            }
+        }
+
+        // Event preview is intentionally independent of successful RGB/event
+        // pairing. It remains live during sync recovery and may drop old
+        // preview chunks without changing the recorded event stream.
+        if (displayEnabled && hasEventCam) {
+            CdFrameData eventFrame;
+            if (prophesee->getLatestFrame(eventFrame) && eventFrame.valid) {
+                cv::Mat evFrame = cdFrameToMat(eventFrame);
+                if (!evFrame.empty()) {
+                    cv::resize(evFrame, panelEvent, cv::Size(PANEL_W, PANEL_H));
                 }
             }
         }

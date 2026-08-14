@@ -9,6 +9,8 @@
 #include <deque>
 #include <cstdint>
 #include <limits>
+#include <condition_variable>
+#include <memory>
 
 // Metavision SDK
 #include <metavision/sdk/driver/camera.h>
@@ -30,6 +32,23 @@ struct CdEvent {
     int64_t  t;      // microseconds
 };
 
+enum class EventDropReason : uint8_t {
+    None = 0,
+    CdQueueOverflow,
+    ChunkPoolExhausted,
+    UnknownInputGap
+};
+
+inline const char *eventDropReasonName(EventDropReason reason) {
+    switch (reason) {
+    case EventDropReason::None: return "none";
+    case EventDropReason::CdQueueOverflow: return "cd_queue_overflow";
+    case EventDropReason::ChunkPoolExhausted: return "chunk_pool_exhausted";
+    case EventDropReason::UnknownInputGap: return "unknown_input_gap";
+    }
+    return "unknown";
+}
+
 /**
  * @brief A trigger-sliced batch of events – all events that occurred
  *        between two consecutive rising-edge trigger signals.
@@ -44,6 +63,11 @@ struct EventSliceData {
     uint64_t sliceSeq = 0;
     int64_t triggerStartHostReceiptUs = 0;
     int64_t triggerEndHostReceiptUs = 0;
+    bool complete = true;
+    uint64_t inputEventCount = 0;
+    uint64_t savedEventCount = 0;
+    uint64_t droppedEventCount = 0;
+    EventDropReason dropReason = EventDropReason::None;
     bool valid      = false;
 };
 
@@ -81,7 +105,8 @@ public:
      * @param filePath            Optional RAW file path.  If empty, the first available live camera is used.
      */
     explicit PropheseeProcessor(int accumulationTimeUs = 33000,
-                                const std::string &filePath = "");
+                                const std::string &filePath = "",
+                                bool previewEnabled = true);
     ~PropheseeProcessor();
 
     /// Start the processing thread.  Non-blocking.
@@ -116,7 +141,10 @@ public:
 private:
     /// Main loop running on the worker thread.
     void processingLoop();
+    void slicerLoop();
+    void previewLoop();
     void publishEventBufferStats();
+    void initialiseChunkPool();
 
     // ── Camera / SDK objects ───────────────────────────────────────────
     Metavision::Camera cam_;
@@ -124,6 +152,8 @@ private:
     int height_ = 0;
     int accumulationTimeUs_;
     std::string filePath_;
+    bool previewEnabled_ = true;
+    std::unique_ptr<Metavision::PeriodicFrameGenerationAlgorithm> frameGenerator_;
 
     // ── Stats (readable from SyncProcessor monitor) ─────────────────────
     std::atomic<double> evsFps_{0.0};
@@ -135,11 +165,14 @@ private:
 
     // ── Threading ──────────────────────────────────────────────────────
     std::thread       workerThread_;
+    std::thread       slicerThread_;
+    std::thread       previewThread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stopRequested_{false};
+    std::atomic<bool> pipelineStopRequested_{false};
 
     // ── Trigger-sliced events (bounded queue) ──────────────────────────
-    static constexpr size_t MAX_SLICE_QUEUE = 60;  // ~2 s @ 30 fps
+    static constexpr size_t MAX_SLICE_QUEUE = 10;
     std::deque<EventSliceData> sliceQueue_;
     mutable std::mutex         sliceMutex_;
 
@@ -156,11 +189,66 @@ private:
     std::mutex        frameMutex_;
     std::atomic<bool> newFrameReady_{false};
 
-    // ── Trigger-slicing state (owned by the worker thread – no mutex) ──
+    // ── Bounded producer -> slicer pipeline ────────────────────────────
+    struct CdChunk {
+        std::vector<Metavision::EventCD> events;
+    };
+
+    struct TriggerMarker {
+        int64_t timestampUs = 0;
+        int64_t hostReceiptUs = 0;
+        uint64_t sequence = 0;
+    };
+
+    struct CdGap {
+        int64_t firstTs = 0;
+        int64_t lastTs = 0;
+        uint64_t eventCount = 0;
+        EventDropReason reason = EventDropReason::None;
+    };
+
+    struct SlicerInput {
+        enum class Type : uint8_t { CdChunk, Trigger, Gap };
+        Type type = Type::CdChunk;
+        std::shared_ptr<CdChunk> chunk;
+        TriggerMarker trigger;
+        CdGap gap;
+    };
+
+    static constexpr size_t CD_CHUNK_EVENT_CAPACITY = 65536;
+    static constexpr size_t MAX_QUEUED_CD_CHUNKS = 32;
+    static constexpr uint64_t MAX_CD_QUEUE_BYTES = 32ULL * 1024ULL * 1024ULL;
+    static constexpr size_t CD_CHUNK_POOL_SIZE = 40;
+    static constexpr size_t MAX_PREVIEW_CHUNKS = 2;
+
+    std::vector<std::shared_ptr<CdChunk>> cdChunkPool_;
+    size_t nextPoolSearchIndex_ = 0;
+    std::shared_ptr<CdChunk> fillingChunk_;
+    std::deque<SlicerInput> slicerInputQueue_;
+    std::deque<std::shared_ptr<CdChunk>> previewQueue_;
+    mutable std::mutex inputMutex_;
+    std::condition_variable slicerCv_;
+    std::condition_variable previewCv_;
+    size_t queuedCdChunkCount_ = 0;
+    uint64_t queuedCdEventCount_ = 0;
+
+    std::shared_ptr<CdChunk> acquireChunkLocked();
+    void sealFillingChunkLocked();
+    bool dropOldestCdChunkLocked(EventDropReason reason);
+    void appendGapAtTailLocked(int64_t firstTs, int64_t lastTs,
+                               uint64_t eventCount, EventDropReason reason);
+    void coalesceAdjacentGapsLocked();
+    void publishCdQueueStatsLocked();
+
+    // Slicer-owned state. Only atomic snapshots are read by the monitor.
     std::vector<CdEvent> eventBuffer_;
     int64_t              lastTriggerTs_ = 0;
     int64_t              lastTriggerHostReceiptUs_ = 0;
     bool                 triggerActive_ = false;
+
+    // Trigger callback filter state, protected by inputMutex_.
+    int64_t producerLastTriggerTs_ = 0;
+    bool producerTriggerActive_ = false;
 
     // CD callback diagnostics. The SDK callback owns the non-atomic baseline
     // values; only the published values are read by the monitor thread.
@@ -173,6 +261,8 @@ private:
     std::atomic<uint64_t> cdBatchCount_{0};
     std::atomic<uint64_t> cdEventCount_{0};
     std::atomic<uint64_t> cdBatchDropCount_{0};
+    std::atomic<uint64_t> cdDroppedEventCount_{0};
+    std::atomic<uint64_t> cdQueueShedCount_{0};
     std::atomic<int64_t>  latestCdFirstTs_{0};
     std::atomic<int64_t>  latestCdLastTs_{0};
     std::atomic<int64_t>  latestCdHostReceiptUs_{0};
@@ -194,6 +284,12 @@ private:
     std::atomic<uint64_t> eventBufferPeakBytes_{0};
     std::atomic<int64_t>  eventBufferCoverageUs_{0};
 
+    std::atomic<uint64_t> cdQueueChunkCount_{0};
+    std::atomic<uint64_t> cdQueueEventCount_{0};
+    std::atomic<uint64_t> cdQueueBytes_{0};
+    std::atomic<uint64_t> cdQueuePeakBytes_{0};
+    std::atomic<uint64_t> previewDropCount_{0};
+
     // ── Trigger diagnostics ────────────────────────────────────────────
     //    Min interval filter: reject any rising edge closer than half
     //    a frame period to the previous accepted trigger.  This filters
@@ -207,6 +303,9 @@ private:
     std::atomic<int64_t>  latestTriggerIntervalUs_{0};
     std::atomic<uint64_t> latestTriggerEstimatedPeriods_{0};
     std::atomic<uint64_t> triggerGapCount_{0};
+    std::atomic<int64_t>  latestTriggerCallbackDurationUs_{0};
+    std::atomic<int64_t>  triggerCallbackWindowMaxUs_{0};
+    std::atomic<uint64_t> incompleteSlicesProduced_{0};
 public:
     uint64_t trigAccepted() const { return trigAccepted_.load(); }
     uint64_t trigRejected() const { return trigRejected_.load(); }

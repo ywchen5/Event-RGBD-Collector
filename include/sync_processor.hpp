@@ -192,6 +192,8 @@ private:
     uint64_t phaseOrbDropCount_ = 0;
     uint64_t phaseEvsDropCount_ = 0;
     uint64_t phaseRejectCount_ = 0;
+    uint64_t incompleteEventSliceCount_ = 0;
+    uint64_t incompleteEventLogCount_ = 0;
     uint64_t driftRejectCount_ = 0;
     uint64_t mismatchLogCount_ = 0;
     uint64_t orbEnqueueLogCount_ = 0;
