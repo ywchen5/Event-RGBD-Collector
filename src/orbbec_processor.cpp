@@ -238,7 +238,6 @@ OrbbecProcessor::OrbbecProcessor(const OrbbecColorControlConfig &colorControl)
     // ── Software Align filter (Depth→Color) ────────────────────────
     alignFilter_ = std::make_unique<ob::Align>(OB_STREAM_COLOR);
 
-    Log::info("Orbbec", "Initialised.");
 }
 
 OrbbecProcessor::~OrbbecProcessor() {
@@ -246,7 +245,6 @@ OrbbecProcessor::~OrbbecProcessor() {
     if (pipeline_) {
         pipeline_->stop();
     }
-    Log::info("Orbbec", "Destroyed.");
 }
 
 // ============================================================================
@@ -259,7 +257,6 @@ void OrbbecProcessor::start() {
     stopRequested_.store(false);
     running_.store(true);
     workerThread_ = std::thread(&OrbbecProcessor::processingLoop, this);
-    Log::info("Orbbec", "Worker thread started.");
 }
 
 void OrbbecProcessor::stop() {
@@ -270,7 +267,6 @@ void OrbbecProcessor::stop() {
         workerThread_.join();
     }
     running_.store(false);
-    Log::info("Orbbec", "Worker thread stopped.");
 }
 
 // ============================================================================

@@ -52,7 +52,9 @@ struct OrbbecColorControlConfig {
  *        Mirrors the Python OrbbecCamera.get_frames() return values.
  */
 struct OrbbecFrameData {
-    // Color image (BGR, 3-channel, row-major)
+    // Color payload in the SDK-reported native format. For MJPG this is the
+    // encoded JPEG byte stream; uncompressed layouts are described by
+    // colorFormat.
     std::vector<uint8_t> colorData;
     uint32_t colorWidth  = 0;
     uint32_t colorHeight = 0;

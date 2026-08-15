@@ -20,6 +20,7 @@
 #include <optional>
 #include <algorithm>
 #include <cctype>
+#include <sstream>
 
 // OpenCV for visualisation
 #include <opencv2/core.hpp>
@@ -137,6 +138,19 @@ static OrbbecColorControlConfig parseColorControlConfig(int argc, char *argv[]) 
     return cfg;
 }
 
+static DataRecorder::Hdf5StorageMode parseHdf5StorageMode(int argc, char *argv[]) {
+    std::string mode = getFlagValue(argc, argv, "--hdf5-storage", "contiguous");
+    std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (mode == "adaptive") return DataRecorder::Hdf5StorageMode::Adaptive;
+    if (mode != "contiguous") {
+        Log::warn("Main", "Unknown --hdf5-storage '" + mode
+                  + "'. Using contiguous.");
+    }
+    return DataRecorder::Hdf5StorageMode::Contiguous;
+}
+
 // Get first positional argument (non-flag, non-flag-value)
 // @code-review: also an identifier function
 static std::string getPositional(int argc, char *argv[]) {
@@ -150,6 +164,8 @@ static std::string getPositional(int argc, char *argv[]) {
             std::strcmp(argv[i], "--stop-after-triggers") == 0 ||
             std::strcmp(argv[i], "--rgb-event-offset-us") == 0 ||
             std::strcmp(argv[i], "--rgb-event-offset-frames") == 0 ||
+            std::strcmp(argv[i], "--hdf5-storage") == 0 ||
+            std::strcmp(argv[i], "--hdf5-workers") == 0 ||
             std::strcmp(argv[i], "--color-format") == 0 ||
             std::strcmp(argv[i], "--color-auto-exposure") == 0 ||
             std::strcmp(argv[i], "--color-exposure") == 0 ||
@@ -313,6 +329,18 @@ static cv::Mat renderLogPanel(int width, int height) {
 int main(int argc, char *argv[]) {
     std::signal(SIGINT, signalHandler);
 
+    std::ostringstream commandLine;
+    for (int i = 0; i < argc; ++i) {
+        if (i > 0) commandLine << ' ';
+        const std::string arg = argv[i] ? argv[i] : "";
+        if (arg.find_first_of(" \t\"") != std::string::npos) {
+            commandLine << '"' << arg << '"';
+        } else {
+            commandLine << arg;
+        }
+    }
+    Log::info("Main", "Command line: " + commandLine.str());
+
     // ── Parse arguments ─────────────────────────────────────────────────
     bool storeEnabled   = hasFlag(argc, argv, "--store");
     bool displayEnabled = !hasFlag(argc, argv, "--no-display");
@@ -320,6 +348,11 @@ int main(int argc, char *argv[]) {
                              getFlagValue(argc, argv, "-o", "./output"));
     int64_t maxSyncedPairs = getInt64FlagValue(argc, argv, "--max-synced-pairs", 0);
     int64_t stopAfterTriggers = getInt64FlagValue(argc, argv, "--stop-after-triggers", 0);
+    int64_t hdf5Workers = getInt64FlagValue(argc, argv, "--hdf5-workers", 4);
+    if (hdf5Workers < 1 || hdf5Workers > 4) {
+        Log::warn("Main", "--hdf5-workers must be in [1, 4]. Using 1.");
+        hdf5Workers = 1;
+    }
     std::string rawFile = getPositional(argc, argv);
 
     if (storeEnabled) {
@@ -364,9 +397,11 @@ int main(int argc, char *argv[]) {
 
     try {
         if (!rawFile.empty()) {
-            prophesee = std::make_unique<PropheseeProcessor>(33000, rawFile);
+            prophesee = std::make_unique<PropheseeProcessor>(33000, rawFile,
+                                                             displayEnabled);
         } else {
-            prophesee = std::make_unique<PropheseeProcessor>();
+            prophesee = std::make_unique<PropheseeProcessor>(33000, "",
+                                                             displayEnabled);
         }
         prophesee->start();  // launches the processing thread
         hasEventCam = true;
@@ -390,8 +425,16 @@ int main(int argc, char *argv[]) {
     // ════════════════════════════════════════════════════════════════════
     std::unique_ptr<DataRecorder> recorder;
     if (storeEnabled && hasEventCam) {
-        recorder = std::make_unique<DataRecorder>(outputRoot);
+        recorder = std::make_unique<DataRecorder>(
+            outputRoot, parseHdf5StorageMode(argc, argv),
+            static_cast<int>(hdf5Workers));
         recorder->start();
+        const std::string sessionLogPath = recorder->sessionPath() + "/session.log";
+        if (Log::setFile(sessionLogPath)) {
+            Log::info("Main", "Session log: " + sessionLogPath);
+        } else {
+            Log::warn("Main", "Could not open session log: " + sessionLogPath);
+        }
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -489,11 +532,6 @@ int main(int argc, char *argv[]) {
             }
 
             if (displayEnabled && hasDisplayPair) {
-                cv::Mat evFrame = cdFrameToMat(displayPair.cdFrame);
-                if (!evFrame.empty()) {
-                    cv::resize(evFrame, panelEvent, cv::Size(PANEL_W, PANEL_H));
-                }
-
                 cv::Mat rgb = decodeColor(displayPair.orbbec);
                 if (!rgb.empty()) {
                     cv::resize(rgb, panelRGB, cv::Size(PANEL_W, PANEL_H));
@@ -521,6 +559,19 @@ int main(int argc, char *argv[]) {
                     if (!depthJet.empty()) {
                         cv::resize(depthJet, panelDepth, cv::Size(PANEL_W, PANEL_H));
                     }
+                }
+            }
+        }
+
+        // Event preview is intentionally independent of successful RGB/event
+        // pairing. It remains live during sync recovery and may drop old
+        // preview chunks without changing the recorded event stream.
+        if (displayEnabled && hasEventCam) {
+            CdFrameData eventFrame;
+            if (prophesee->getLatestFrame(eventFrame) && eventFrame.valid) {
+                cv::Mat evFrame = cdFrameToMat(eventFrame);
+                if (!evFrame.empty()) {
+                    cv::resize(evFrame, panelEvent, cv::Size(PANEL_W, PANEL_H));
                 }
             }
         }
@@ -578,12 +629,28 @@ int main(int argc, char *argv[]) {
     // ════════════════════════════════════════════════════════════════════
     //  5.  Cleanup
     // ════════════════════════════════════════════════════════════════════
-    if (recorder) recorder->stop();
+    // Stop pair production first, then transfer every pair that Sync had
+    // already completed. Previously Recorder was stopped first, so pairs left
+    // in Sync's output queue could never be enqueued (57 in data814).
     if (sync) sync->stop();
+    uint64_t shutdownDrainedPairs = 0;
+    if (recorder && sync) {
+        while (sync->popPair(pair)) {
+            if (!pair.valid) continue;
+            recorder->enqueue(pair);
+            ++pairCount;
+            ++shutdownDrainedPairs;
+        }
+        Log::info("Main", "Shutdown drained "
+                  + std::to_string(shutdownDrainedPairs)
+                  + " completed Sync pairs into Recorder.");
+    }
     if (hasEventCam) prophesee->stop();
     if (orbbec) orbbec->stop();
+    if (recorder) recorder->stop();
 
     Log::info("Main", "Finished. Synced pairs: " + std::to_string(pairCount)
              + "  Orbbec-only frames: " + std::to_string(obOnlyCount));
+    Log::closeFile();
     return 0;
 }

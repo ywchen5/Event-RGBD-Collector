@@ -15,11 +15,11 @@
 /**
  * @brief A synchronised pair: one Orbbec frame matched with one event slice.
  *
- *        Because both sensors are driven by the *same* hardware trigger,
- *        the Nth Orbbec frameset and the Nth event slice are physically
- *        co-captured.  The SyncProcessor simply pairs them by arrival
- *        order, which is far more robust than timestamp-domain matching
- *        across two independent device clocks.
+ *        Both sensors are driven by the same hardware trigger.  Runtime
+ *        matching therefore checks the progress of both trigger timelines
+ *        and only emits a pair when their mapped timestamps are within a
+ *        bounded residual.  A missing item on either side is discarded
+ *        without changing the long-term clock offset.
  */
 struct SyncedPair {
     OrbbecFrameData  orbbec;
@@ -48,7 +48,7 @@ struct SyncedPair {
 /**
  * @brief SyncProcessor – runs in a dedicated thread, continuously drains
  *        the OrbbecProcessor and PropheseeProcessor front-buffers and
- *        pairs them using a robust sequence-number strategy.
+ *        pairs them using continuity checks plus a timestamp residual gate.
  *
  *  Design rationale
  *  ────────────────
@@ -59,22 +59,20 @@ struct SyncedPair {
  *      • Exactly 1 Orbbec frameset  (depth + color)
  *      • Exactly 1 event slice      (events between two trigger edges)
  *
- *  They always arrive in the same order.  Therefore the simplest and
- *  most robust matching is: pair #N with #N.
- *
- *  A small ring-buffer on each side absorbs jitter in case one sensor
- *  delivers slightly faster than the other.  We keep a clock-offset
- *  estimate (delta_orb_to_evs) for *monitoring only* – it is never
- *  used for the actual matching decision.
+ *  A small ring-buffer on each side absorbs arrival jitter.  Raw frame
+ *  indices, producer/trigger sequence numbers and timestamp periods are
+ *  tracked between accepted pairs.  Timestamp mapping decides which side
+ *  is stale when one stream has skipped an item.
  *
  *  Strategy hierarchy (in order of priority):
  *  ──────────────────────────────────────────
- *  1. **Sequence pairing** – always consume the oldest from each buffer.
- *  2. **Stall guard**      – if one buffer grows > MAX_LEAD while the
+ *  1. **Continuity check** – compare progress since the last valid pair.
+ *  2. **Residual gate**    – never emit a pair farther than half a frame.
+ *  3. **Stall guard**      – if one buffer grows > MAX_LEAD while the
  *                            other is empty, the leading sensor is too
  *                            far ahead; drop its oldest frame to stay
  *                            bounded.
- *  3. **Clock monitoring** – track cross-clock diff for diagnostics.
+ *  4. **Clock tracking**   – update drift only from stable valid pairs.
  */
 class SyncProcessor {
 public:
@@ -142,17 +140,26 @@ private:
 
     // ── Clock-offset estimate ──────────────────────────────────────────
     //    deltaOrbToEvs_ maps Orbbec timestamps onto the event timeline.
-    //    Initialised during bootstrap from a true timestamp match, then
-    //    maintained every pair via EMA so clockDiff stays near zero.
+    //    Initialised during bootstrap, then maintained only from continuous,
+    //    low-residual pairs.  Discrete frame-phase errors never enter the EMA.
     int64_t  deltaOrbToEvs_      = 0;     // µs
-    int64_t  initialDelta_       = 0;
     static constexpr double DRIFT_ALPHA = 0.1;
+    static constexpr int64_t DRIFT_SAMPLE_LIMIT_US = 2000;
+    static constexpr int64_t MAX_DRIFT_UPDATE_US = 100;
+    static constexpr uint32_t RECOVERY_STABLE_PAIRS = 5;
+    uint32_t recoveryPairsRemaining_ = 0;
 
-    // ── Nearest-timestamp pairing ───────────────────────────────────────
-    //    For each Orbbec frame, pick the event slice with the closest
-    //    mapped timestamp.  Extra slices (from N:1 trigger ratio) are
-    //    silently discarded.  No REALIGN / RE-BOOTSTRAP needed.
+    // ── Runtime continuity and residual gate ───────────────────────────
     static constexpr int64_t FRAME_INTERVAL_US = 33333;  // 30 fps
+    static constexpr int64_t MATCH_TOLERANCE_US = FRAME_INTERVAL_US / 2;
+
+    bool     haveLastAcceptedPair_ = false;
+    uint64_t lastRawColorFrameIndex_ = 0;
+    uint64_t lastOrbProducedSeq_ = 0;
+    uint64_t lastEventSliceSeq_ = 0;
+    uint64_t lastEventTriggerStartSeq_ = 0;
+    int64_t  lastOrbTimestampUs_ = 0;
+    int64_t  lastEventStartTimestampUs_ = 0;
 
     // ── Sequence counter ───────────────────────────────────────────────
     uint64_t nextSeq_ = 0;
@@ -177,10 +184,14 @@ private:
     std::atomic<bool> stopRequested_{false};
 
     // ── Diagnostics ────────────────────────────────────────────────────
-    uint64_t pairCount_      = 0;
     uint64_t totalPairCount_ = 0;   // never reset
     uint64_t orbDropCount_   = 0;
     uint64_t evsDropCount_   = 0;
-    std::vector<int64_t> diffSamples_;  // for periodic average / max
-    std::chrono::steady_clock::time_point startTime_;
+    uint64_t phaseOrbDropCount_ = 0;
+    uint64_t phaseEvsDropCount_ = 0;
+    uint64_t phaseRejectCount_ = 0;
+    uint64_t incompleteEventSliceCount_ = 0;
+    uint64_t incompleteEventLogCount_ = 0;
+    uint64_t driftRejectCount_ = 0;
+    uint64_t mismatchLogCount_ = 0;
 };

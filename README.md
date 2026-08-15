@@ -2,6 +2,9 @@
 This is a software for collecting data from event camera and RGBD camera.
 We build the hardware with Prophesee EVK4 Event camera together with ORBBEC's Femote Bolt.
 
+The session layout, HDF5 schema, CSV columns and timestamp domains are
+documented in [DATA_FORMAT.md](DATA_FORMAT.md).
+
 To install the software, please put ORBBEC-SDK in the thirdparty folder and install Prophesee's Metavision SDK 4.6 yourself.
 
 Windows users must also register Orbbec metadata before running the collector. See `thirdparty/OrbbecSDK/shared/obsensor_metadata_win10.md` and run `thirdparty/OrbbecSDK/shared/obsensor_metadata_win10.ps1 -op install_all` from an elevated PowerShell after connecting the device.
@@ -50,6 +53,7 @@ $env:PATH="D:\ywchen\Event-RGBD-Collector\thirdparty\OrbbecSDK\bin;C:\Program Fi
 
 Useful options:
 
+- `--hdf5-workers 1|2|3|4` (default `4`; use `1` for conservative fallback or A/B tests)
 - `--color-auto-exposure 0|1`
 - `--color-exposure N`
 - `--color-gain N`
@@ -75,24 +79,14 @@ Color property snapshot after config: auto_exposure=0 exposure=100 ...
 If a non-MJPG color format is unsupported, the SDK will report that during
 initialization; use `MJPG` as the baseline.
 
-`frame\sync_timestamps.csv` also records trigger/frame sequence diagnostics:
+`frame\sync_timestamps.csv` records the aligned/raw Orbbec frame indices,
+software producer sequences, accepted Prophesee trigger/slice sequences, host
+receipt times and mapped cross-camera timestamps. Its current 29-column schema
+and field formulas are listed in [DATA_FORMAT.md](DATA_FORMAT.md).
 
-- `event_trigger_start_seq`, `event_trigger_end_seq`: accepted Prophesee trigger sequence for each event slice.
-- `rgb_frame_index`, `depth_frame_index`: Orbbec aligned frame indices.
-- `raw_rgb_frame_index`, `raw_depth_frame_index`: Orbbec raw frame indices before alignment.
-- `rgb_color_format`: actual Orbbec color frame format enum value.
-- `rgb_prop_*`: Orbbec color device property snapshot read near each saved frame, including exposure and gain.
-- `*_system_ts_us`: Orbbec SDK system timestamps for arrival/output timing checks.
-- `*_global_ts_us`: Orbbec SDK global timestamps, when available.
-- `*_metadata_size`: raw metadata buffer size reported by the SDK.
-- `*_metadata_hex`: raw metadata bytes written as a continuous hex string.
-- `*_meta_sensor_timestamp`: Orbbec frame metadata timestamp reported as the middle of capture by the SDK.
-- `*_meta_frame_number`, `*_meta_exposure`, `*_meta_gpio_input_data`: Orbbec metadata for checking frame sequence, exposure changes, and trigger/GPIO state.
-- `*_meta_type_0` ... `*_meta_type_33`: all raw `OBFrameMetadataType` values exposed by `hasMetadata()` / `getMetadataValue()`.
-
-Missing Orbbec metadata is written as `-1`.  Compare `rgb_raw_ts_us`,
-`raw_rgb_meta_sensor_timestamp`, and `raw_rgb_meta_frame_number` first when
-checking whether the saved RGB visual content is offset from the timestamp used
-for event pairing.
+Orbbec system/global timestamps, raw pre-align timestamps, frame metadata and
+color-control snapshots are currently collected in memory for diagnostics but
+are not yet persisted by `DataRecorder`. Always treat the CSV header generated
+by the running binary as the authoritative schema.
 
 If the program reports `Orbbec camera initialization failed: No device found`, first verify that Windows Device Manager sees the camera, then rerun the metadata registration script above. This error usually means the SDK cannot enumerate a connected device, not that the RGBD pipeline logic is broken.
