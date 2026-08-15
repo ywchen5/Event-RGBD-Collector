@@ -9,6 +9,13 @@
 #include <iterator>
 #include <numeric>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 int64_t steadyNowUs() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -182,6 +189,54 @@ void PropheseeProcessor::initialiseChunkPool() {
     nextPoolSearchIndex_ = 0;
 }
 
+void PropheseeProcessor::initialiseSliceBufferPool() {
+    sliceBufferPool_ = std::make_shared<SliceBufferPoolState>();
+    sliceBufferPool_->cached.reserve(MAX_CACHED_SLICE_BUFFERS);
+    eventBuffer_ = acquireSliceBuffer();
+}
+
+std::shared_ptr<CdEventBuffer> PropheseeProcessor::acquireSliceBuffer() {
+    const auto state = sliceBufferPool_;
+    std::unique_ptr<CdEventBuffer> buffer;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (!state->cached.empty()) {
+            buffer = std::move(state->cached.back());
+            state->cached.pop_back();
+            state->cacheCount.store(state->cached.size(), std::memory_order_relaxed);
+            state->reuses.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    if (!buffer) {
+        buffer = std::make_unique<CdEventBuffer>();
+        state->allocations.fetch_add(1, std::memory_order_relaxed);
+    }
+    buffer->clear();
+    if (buffer->capacity() < INITIAL_SLICE_EVENT_CAPACITY) {
+        buffer->reserve(INITIAL_SLICE_EVENT_CAPACITY);
+        slicerBufferGrowthCount_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    return std::shared_ptr<CdEventBuffer>(
+        buffer.release(),
+        [state](CdEventBuffer *returned) {
+            if (!returned) return;
+            returned->clear();
+            state->releases.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->cached.size() < MAX_CACHED_SLICE_BUFFERS) {
+                state->cached.emplace_back(returned);
+                const uint64_t cached = static_cast<uint64_t>(state->cached.size());
+                state->cacheCount.store(cached, std::memory_order_relaxed);
+                updateAtomicMax(state->cachePeak, cached);
+            } else {
+                state->discards.fetch_add(1, std::memory_order_relaxed);
+                delete returned;
+            }
+        });
+}
+
 std::shared_ptr<PropheseeProcessor::CdChunk>
 PropheseeProcessor::acquireChunkLocked() {
     for (size_t n = 0; n < cdChunkPool_.size(); ++n) {
@@ -301,8 +356,10 @@ void PropheseeProcessor::sealFillingChunkLocked() {
 }
 
 void PropheseeProcessor::publishEventBufferStats() {
-    const uint64_t count = static_cast<uint64_t>(eventBuffer_.size());
-    const uint64_t capacity = static_cast<uint64_t>(eventBuffer_.capacity());
+    const uint64_t count = eventBuffer_
+        ? static_cast<uint64_t>(eventBuffer_->size()) : 0;
+    const uint64_t capacity = eventBuffer_
+        ? static_cast<uint64_t>(eventBuffer_->capacity()) : 0;
     const uint64_t bytes = count * sizeof(CdEvent);
     eventBufferCount_.store(count, std::memory_order_relaxed);
     eventBufferCapacity_.store(capacity, std::memory_order_relaxed);
@@ -312,9 +369,9 @@ void PropheseeProcessor::publishEventBufferStats() {
     updateAtomicMax(eventBufferPeakBytes_, bytes);
 
     int64_t coverageUs = 0;
-    if (eventBuffer_.size() >= 2) {
+    if (eventBuffer_ && eventBuffer_->size() >= 2) {
         coverageUs = std::max<int64_t>(0,
-            eventBuffer_.back().t - eventBuffer_.front().t);
+            eventBuffer_->back().t - eventBuffer_->front().t);
     }
     eventBufferCoverageUs_.store(coverageUs, std::memory_order_relaxed);
 }
@@ -324,6 +381,15 @@ void PropheseeProcessor::publishEventBufferStats() {
 // ============================================================================
 
 void PropheseeProcessor::slicerLoop() {
+#ifdef _WIN32
+    if (SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)) {
+        Log::info("Prophesee", "Slicer thread priority set to ABOVE_NORMAL.");
+    } else {
+        Log::warn("Prophesee", "Could not raise slicer thread priority, error="
+                  + std::to_string(GetLastError()));
+    }
+#endif
+
     std::vector<CdGap> pendingGaps;
     bool eventOrderBroken = false;
 
@@ -348,25 +414,25 @@ void PropheseeProcessor::slicerLoop() {
         if (input.type == SlicerInput::Type::CdChunk && input.chunk) {
             if (triggerActive_) {
                 const auto &events = input.chunk->events;
-                if (!eventBuffer_.empty() && !events.empty() &&
-                    static_cast<int64_t>(events.front().t) < eventBuffer_.back().t) {
+                if (!eventBuffer_->empty() && !events.empty() &&
+                    static_cast<int64_t>(events.front().t) < eventBuffer_->back().t) {
                     eventOrderBroken = true;
                 }
 
                 const int64_t copyStartUs = steadyNowUs();
-                const size_t requiredCapacity = eventBuffer_.size() + events.size();
-                if (requiredCapacity > eventBuffer_.capacity()) {
-                    const size_t geometricCapacity = eventBuffer_.capacity()
-                        + eventBuffer_.capacity() / 2;
+                const size_t requiredCapacity = eventBuffer_->size() + events.size();
+                if (requiredCapacity > eventBuffer_->capacity()) {
+                    const size_t geometricCapacity = eventBuffer_->capacity()
+                        + eventBuffer_->capacity() / 2;
                     const size_t newCapacity = std::max({
                         requiredCapacity,
                         geometricCapacity,
                         INITIAL_SLICE_EVENT_CAPACITY
                     });
-                    eventBuffer_.reserve(newCapacity);
+                    eventBuffer_->reserve(newCapacity);
                     slicerBufferGrowthCount_.fetch_add(1, std::memory_order_relaxed);
                 }
-                eventBuffer_.insert(eventBuffer_.end(), events.begin(), events.end());
+                eventBuffer_->insert(eventBuffer_->end(), events.begin(), events.end());
                 const int64_t copyDurationUs = steadyNowUs() - copyStartUs;
                 slicerCopiedChunkCount_.fetch_add(1, std::memory_order_relaxed);
                 slicerCopiedEventCount_.fetch_add(
@@ -393,12 +459,12 @@ void PropheseeProcessor::slicerLoop() {
             lastTriggerTs_ = marker.timestampUs;
             lastTriggerHostReceiptUs_ = marker.hostReceiptUs;
 
-            eventBuffer_.erase(
-                std::remove_if(eventBuffer_.begin(), eventBuffer_.end(),
+            eventBuffer_->erase(
+                std::remove_if(eventBuffer_->begin(), eventBuffer_->end(),
                                [&marker](const CdEvent &event) {
                                    return event.t <= marker.timestampUs;
                                }),
-                eventBuffer_.end());
+                eventBuffer_->end());
             pendingGaps.erase(
                 std::remove_if(pendingGaps.begin(), pendingGaps.end(),
                                [&marker](const CdGap &gap) {
@@ -410,7 +476,7 @@ void PropheseeProcessor::slicerLoop() {
         }
 
         if (eventOrderBroken) {
-            std::stable_sort(eventBuffer_.begin(), eventBuffer_.end(),
+            std::stable_sort(eventBuffer_->begin(), eventBuffer_->end(),
                              [](const CdEvent &a, const CdEvent &b) {
                                  return a.t < b.t;
                              });
@@ -418,25 +484,27 @@ void PropheseeProcessor::slicerLoop() {
         }
 
         const auto first = std::upper_bound(
-            eventBuffer_.begin(), eventBuffer_.end(), lastTriggerTs_,
+            eventBuffer_->begin(), eventBuffer_->end(), lastTriggerTs_,
             [](int64_t ts, const CdEvent &event) { return ts < event.t; });
         const auto after = std::upper_bound(
-            first, eventBuffer_.end(), marker.timestampUs,
+            first, eventBuffer_->end(), marker.timestampUs,
             [](int64_t ts, const CdEvent &event) { return ts < event.t; });
 
         EventSliceData slice;
-        CdEventBuffer sliceEvents;
-        if (first == eventBuffer_.begin() && after == eventBuffer_.end()) {
+        std::shared_ptr<CdEventBuffer> sliceEvents;
+        if (first == eventBuffer_->begin() && after == eventBuffer_->end()) {
+            // The common path transfers ownership without copying. The next
+            // active buffer comes from the recycle pool whenever downstream
+            // has released one.
             sliceEvents = std::move(eventBuffer_);
-            eventBuffer_.clear();
+            eventBuffer_ = acquireSliceBuffer();
         } else {
-            sliceEvents.assign(std::make_move_iterator(first),
-                               std::make_move_iterator(after));
-            CdEventBuffer remaining;
-            remaining.reserve(static_cast<size_t>(eventBuffer_.end() - after));
-            remaining.assign(std::make_move_iterator(after),
-                             std::make_move_iterator(eventBuffer_.end()));
-            eventBuffer_ = std::move(remaining);
+            sliceEvents = acquireSliceBuffer();
+            sliceEvents->assign(std::make_move_iterator(first),
+                                std::make_move_iterator(after));
+            // Retain the active buffer's allocation. Erasing the consumed
+            // prefix moves only the events that arrived after this trigger.
+            eventBuffer_->erase(eventBuffer_->begin(), after);
         }
 
         slice.startTs = lastTriggerTs_;
@@ -445,7 +513,7 @@ void PropheseeProcessor::slicerLoop() {
         slice.triggerEndSeq = marker.sequence;
         slice.triggerStartHostReceiptUs = lastTriggerHostReceiptUs_;
         slice.triggerEndHostReceiptUs = marker.hostReceiptUs;
-        slice.savedEventCount = static_cast<uint64_t>(sliceEvents.size());
+        slice.savedEventCount = static_cast<uint64_t>(sliceEvents->size());
         slice.complete = true;
         slice.dropReason = EventDropReason::None;
 
@@ -477,10 +545,10 @@ void PropheseeProcessor::slicerLoop() {
         slice.sliceSeq = slicesProduced_.fetch_add(1, std::memory_order_relaxed) + 1;
         if (!slice.complete) {
             incompleteSlicesProduced_.fetch_add(1, std::memory_order_relaxed);
-        } else if (!sliceEvents.empty()) {
+        } else if (!sliceEvents->empty()) {
             // Downstream consumers only read event data. Share this immutable
             // buffer across Sync front/queue copies and Recorder tasks.
-            slice.events = std::make_shared<CdEventBuffer>(std::move(sliceEvents));
+            slice.events = std::move(sliceEvents);
         }
 
         const uint64_t queuedEvents = static_cast<uint64_t>(slice.eventCount());
@@ -514,6 +582,13 @@ void PropheseeProcessor::slicerLoop() {
 // ============================================================================
 
 void PropheseeProcessor::previewLoop() {
+#ifdef _WIN32
+    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)) {
+        Log::warn("Prophesee", "Could not lower preview thread priority, error="
+                  + std::to_string(GetLastError()));
+    }
+#endif
+
     while (!pipelineStopRequested_.load()) {
         std::shared_ptr<CdChunk> chunk;
         {
@@ -546,6 +621,7 @@ void PropheseeProcessor::previewLoop() {
 
 void PropheseeProcessor::processingLoop() {
     initialiseChunkPool();
+    initialiseSliceBufferPool();
 
     if (previewEnabled_) {
         frameGenerator_ = std::make_unique<Metavision::PeriodicFrameGenerationAlgorithm>(
@@ -574,6 +650,16 @@ void PropheseeProcessor::processingLoop() {
     cam_.cd().add_callback(
         [this](const Metavision::EventCD *begin,
                const Metavision::EventCD *end) {
+#ifdef _WIN32
+            thread_local bool priorityAttempted = false;
+            if (!priorityAttempted) {
+                priorityAttempted = true;
+                callbackPriorityAttempts_.fetch_add(1, std::memory_order_relaxed);
+                if (SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)) {
+                    callbackPrioritySuccesses_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+#endif
             const int64_t callbackStartUs = steadyNowUs();
             const int64_t callbackHostReceiptUs = callbackStartUs;
             const uint64_t batchEventCount = static_cast<uint64_t>(end - begin);
@@ -655,6 +741,16 @@ void PropheseeProcessor::processingLoop() {
     cam_.ext_trigger().add_callback(
         [this](const Metavision::EventExtTrigger *begin,
                const Metavision::EventExtTrigger *end) {
+#ifdef _WIN32
+            thread_local bool priorityAttempted = false;
+            if (!priorityAttempted) {
+                priorityAttempted = true;
+                callbackPriorityAttempts_.fetch_add(1, std::memory_order_relaxed);
+                if (SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)) {
+                    callbackPrioritySuccesses_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+#endif
             const int64_t callbackStartUs = steadyNowUs();
             for (auto it = begin; it != end; ++it) {
                 if (it->p != 1) continue;
@@ -770,6 +866,12 @@ void PropheseeProcessor::processingLoop() {
         const uint64_t slicerCopyDurationUs = slicerCopyDurationTotalUs_.load();
         const uint64_t slicerBufferGrowths = slicerBufferGrowthCount_.load();
         const uint64_t callbackDurationTotalUs = cdCallbackDurationTotalUs_.load();
+        const uint64_t sliceBufferAllocations =
+            sliceBufferPool_->allocations.load(std::memory_order_relaxed);
+        const uint64_t sliceBufferReuses =
+            sliceBufferPool_->reuses.load(std::memory_order_relaxed);
+        const uint64_t sliceBufferReleases =
+            sliceBufferPool_->releases.load(std::memory_order_relaxed);
 
         const uint64_t windowBatches = batchCount - previousBatchCount;
         const uint64_t windowEvents = eventCount - previousEventCount;
@@ -880,6 +982,14 @@ void PropheseeProcessor::processingLoop() {
              .kvf("Slicer copy CPU", windowSlicerCopyUs / (elapsed * 1e6) * 100.0,
                   2, " %")
              .kv("Slicer buffer growths", windowSlicerBufferGrowths)
+             .kv("Slice buffers alloc/reuse", std::to_string(sliceBufferAllocations)
+                                                  + "/"
+                                                  + std::to_string(sliceBufferReuses))
+             .kv("Slice buffers released", sliceBufferReleases)
+             .kv("Slice buffer cache", std::to_string(
+                    sliceBufferPool_->cacheCount.load(std::memory_order_relaxed))
+                    + "/" + std::to_string(
+                    sliceBufferPool_->cachePeak.load(std::memory_order_relaxed)))
              .kv("Slicer buffer events", eventBufferCount_.load())
              .kv("Slicer buffer coverage", eventBufferCoverageUs_.load(), " us")
              .kv("Slicer bytes/peak", std::to_string(eventBufferBytes_.load()) + "/"
@@ -894,7 +1004,11 @@ void PropheseeProcessor::processingLoop() {
              .kv("Slice drops total/window", std::to_string(sliceDrops) + "/"
                                               + std::to_string(windowSliceDrops))
              .kv("Preview drops total/window", std::to_string(previewDrops) + "/"
-                                                + std::to_string(windowPreviewDrops));
+                                                + std::to_string(windowPreviewDrops))
+             .kv("Callback priority ok/try", std::to_string(
+                    callbackPrioritySuccesses_.load(std::memory_order_relaxed))
+                    + "/" + std::to_string(
+                    callbackPriorityAttempts_.load(std::memory_order_relaxed)));
         Log::banner(block.title(), block.body(), 78);
 
         if (lagLevel == "OVERLOAD") {
@@ -965,6 +1079,20 @@ void PropheseeProcessor::processingLoop() {
               + " slicer_copied_events=" + std::to_string(slicerCopiedEventCount_.load())
               + " slicer_copy_us=" + std::to_string(slicerCopyDurationTotalUs_.load())
               + " slicer_buffer_growths=" + std::to_string(slicerBufferGrowthCount_.load())
+              + " slice_buffer_allocations="
+              + std::to_string(sliceBufferPool_->allocations.load())
+              + " slice_buffer_reuses="
+              + std::to_string(sliceBufferPool_->reuses.load())
+              + " slice_buffer_releases="
+              + std::to_string(sliceBufferPool_->releases.load())
+              + " slice_buffer_discards="
+              + std::to_string(sliceBufferPool_->discards.load())
+              + " slice_buffer_cache_peak="
+              + std::to_string(sliceBufferPool_->cachePeak.load())
+              + " callback_priority_successes="
+              + std::to_string(callbackPrioritySuccesses_.load())
+              + " callback_priority_attempts="
+              + std::to_string(callbackPriorityAttempts_.load())
               + " source_lag_growth_us=" + std::to_string(sourceLagGrowthUs_.load())
               + " cd_queue_peak_bytes=" + std::to_string(cdQueuePeakBytes_.load())
               + " slicer_peak_bytes=" + std::to_string(eventBufferPeakBytes_.load())

@@ -263,10 +263,11 @@ data813 已证明 Recorder 在 event backlog 前已经无法维持输入速率�
 - [x] 增加 `ImagePerf` RGB/depth 分阶段写入统计；仅当 SDK 明确报告 MJPG，且首帧通过
   SOI/EOI、DQT/DHT、OpenCV 解码和分辨率校验时，直接保存原 JPEG bitstream；否则自动
   回退 decode + JPEG quality 95 re-encode。Depth 改为无损 PNG compression level 1。
-- [ ] 实拍验证 MJPG 直存：启动日志出现 `MJPG direct-save enabled`，`ImagePerf` 中
-  fallback/errors 为 0，随机抽查 JPEG 可解码且分辨率正确，并确认 RGB/depth/CSV 数量一致。
-- [ ] 给 Event callback/slicer 更高线程优先级，给 HDF5/image writer 更低优先级，验证过载时
-  优先保住完整 event；Recorder 不足时应丢完整 pair，而不是先产生 incomplete slice。
+- [x] 实拍验证 MJPG 直存：两组分别 1010/1079 帧全部 direct，fallback/invalid/error 为 0；
+  JPEG 结构检查和首/中/尾解码通过，且 RGB/depth/H5/CSV 索引集合一致。
+- [x] 给 Event callback/slicer 更高线程优先级，并降低有损 preview worker 优先级。
+- [ ] 给 HDF5/image writer 更低优先级，验证过载时优先保住完整 event；Recorder 不足时
+  应丢完整 pair，而不是先产生 incomplete slice。
 - [ ] 使用相同 16 Hz 条件验证分片/连续 HDF5 是否能把单 pair 等效耗时降到 `<33.3 ms`。
 - [ ] 评估连续/分片 HDF5：事件连续 dataset + 每个 slice 的 offset/count/start/end 索引。
 - [ ] 如考虑移除 HDF5 mutex，先用 `H5is_library_threadsafe()` 验证库，并进行真实 benchmark。
@@ -342,6 +343,20 @@ data811 回归锚点：
    执行精确 `reserve` 导致同一 slice 内反复搬运已有事件。
 8. [x] 完整 slice 的连续事件 buffer 通过 `shared_ptr<const CdEventBuffer>` 在
    Sync/PairQueue/Recorder 间只读共享；incomplete slice 只传递计数和 gap 元数据。
+9. [x] 增加可安全跨 Recorder 生命周期回收的 slice buffer pool；常见路径继续零拷贝转移
+   vector 所有权，边界切分路径保留 active buffer capacity，并记录 alloc/reuse/release/cache。
+10. [x] Windows 下 CD/trigger callback 与 slicer 使用 `ABOVE_NORMAL`，有损 preview worker
+    使用 `BELOW_NORMAL`；dashboard 记录 callback priority 设置结果。
+11. [x] 无 SCP 实拍验收：`callback priority ok/try=2/2`；1260 个 slice 中 buffer
+    allocation/growth 仅 133 次、reuse 1128 次；稳定窗口输入/复制约
+    `18.08～18.38/18.07～18.39 Mev/s`，CD shed、丢失 event、incomplete slice 和
+    slice queue drop 均为 0，source lag 最终 `-395 us`。
+
+本次 buffer pool 将批量复制累计耗时由旧无 shedding 对照约 `15.6 ns/event` 降至
+约 `5.8 ns/event`，buffer growth 相对 slice 数从约 100% 降至 10.6%，CD queue 峰值
+降至 5 MiB。1258 组 RGB/depth/H5/CSV 索引一致、无缺号，同步 residual 最大 `14 us`。
+该短测 Recorder 虽未丢 pair，但 HDF5 queue 已增长至 127 项/约 1.5 GiB，不能据此判定
+长时间写盘已达到 30 pair/s。
 
 data814 原全程 10 Hz blinking 回归显示输入约 `18.4 Mev/s` 时，旧 slicer 稳态只能消费约
 `14.6 Mev/s`，`1455/1676` slice incomplete。批量复制和共享 buffer 优化后的

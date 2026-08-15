@@ -163,6 +163,8 @@ private:
     void previewLoop();
     void publishEventBufferStats();
     void initialiseChunkPool();
+    void initialiseSliceBufferPool();
+    std::shared_ptr<CdEventBuffer> acquireSliceBuffer();
 
     // ── Camera / SDK objects ───────────────────────────────────────────
     Metavision::Camera cam_;
@@ -240,6 +242,18 @@ private:
     static constexpr size_t MAX_PREVIEW_CHUNKS = 2;
     static constexpr size_t INITIAL_SLICE_EVENT_CAPACITY =
         CD_CHUNK_EVENT_CAPACITY * 12;
+    static constexpr size_t MAX_CACHED_SLICE_BUFFERS = 8;
+
+    struct SliceBufferPoolState {
+        std::mutex mutex;
+        std::vector<std::unique_ptr<CdEventBuffer>> cached;
+        std::atomic<uint64_t> allocations{0};
+        std::atomic<uint64_t> reuses{0};
+        std::atomic<uint64_t> releases{0};
+        std::atomic<uint64_t> discards{0};
+        std::atomic<uint64_t> cacheCount{0};
+        std::atomic<uint64_t> cachePeak{0};
+    };
 
     std::vector<std::shared_ptr<CdChunk>> cdChunkPool_;
     size_t nextPoolSearchIndex_ = 0;
@@ -251,6 +265,7 @@ private:
     std::condition_variable previewCv_;
     size_t queuedCdChunkCount_ = 0;
     uint64_t queuedCdEventCount_ = 0;
+    std::shared_ptr<SliceBufferPoolState> sliceBufferPool_;
 
     std::shared_ptr<CdChunk> acquireChunkLocked();
     void sealFillingChunkLocked();
@@ -261,7 +276,7 @@ private:
     void publishCdQueueStatsLocked();
 
     // Slicer-owned state. Only atomic snapshots are read by the monitor.
-    CdEventBuffer eventBuffer_;
+    std::shared_ptr<CdEventBuffer> eventBuffer_;
     int64_t              lastTriggerTs_ = 0;
     int64_t              lastTriggerHostReceiptUs_ = 0;
     bool                 triggerActive_ = false;
@@ -314,6 +329,8 @@ private:
     std::atomic<uint64_t> cdQueueBytes_{0};
     std::atomic<uint64_t> cdQueuePeakBytes_{0};
     std::atomic<uint64_t> previewDropCount_{0};
+    std::atomic<uint64_t> callbackPriorityAttempts_{0};
+    std::atomic<uint64_t> callbackPrioritySuccesses_{0};
 
     // ── Trigger diagnostics ────────────────────────────────────────────
     //    Min interval filter: reject any rising edge closer than half
