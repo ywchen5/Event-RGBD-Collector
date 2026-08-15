@@ -392,6 +392,24 @@ void PropheseeProcessor::slicerLoop() {
 
     std::vector<CdGap> pendingGaps;
     bool eventOrderBroken = false;
+    bool discardActiveSlice = false;
+
+    auto appendPendingGap = [&pendingGaps](int64_t firstTs, int64_t lastTs,
+                                            uint64_t eventCount,
+                                            EventDropReason reason) {
+        if (eventCount == 0 || lastTs < firstTs) return;
+        // During a trigger outage there can be thousands of CD chunks. Keep a
+        // single descriptor for consecutive drops instead of growing another
+        // unbounded container while the event payload itself is being shed.
+        if (!pendingGaps.empty() && pendingGaps.back().reason == reason &&
+            firstTs >= pendingGaps.back().firstTs) {
+            auto &gap = pendingGaps.back();
+            gap.lastTs = std::max(gap.lastTs, lastTs);
+            gap.eventCount += eventCount;
+            return;
+        }
+        pendingGaps.push_back({firstTs, lastTs, eventCount, reason});
+    };
 
     while (!pipelineStopRequested_.load()) {
         SlicerInput input;
@@ -414,6 +432,47 @@ void PropheseeProcessor::slicerLoop() {
         if (input.type == SlicerInput::Type::CdChunk && input.chunk) {
             if (triggerActive_) {
                 const auto &events = input.chunk->events;
+                if (events.empty()) continue;
+
+                const uint64_t bufferedEvents = static_cast<uint64_t>(eventBuffer_->size());
+                const uint64_t incomingEvents = static_cast<uint64_t>(events.size());
+                const uint64_t projectedBytes =
+                    (bufferedEvents + incomingEvents) * sizeof(CdEvent);
+                const int64_t newestTs = static_cast<int64_t>(events.back().t);
+                const int64_t coverageUs = std::max<int64_t>(0, newestTs - lastTriggerTs_);
+                const bool coverageExceeded =
+                    coverageUs >= MAX_ACTIVE_SLICE_COVERAGE_US;
+                const bool bytesExceeded = projectedBytes > MAX_ACTIVE_SLICE_BYTES;
+
+                if (discardActiveSlice || coverageExceeded || bytesExceeded) {
+                    int64_t firstDroppedTs = static_cast<int64_t>(events.front().t);
+                    uint64_t droppedEvents = incomingEvents;
+                    if (!discardActiveSlice) {
+                        if (!eventBuffer_->empty()) {
+                            firstDroppedTs = std::min<int64_t>(
+                                firstDroppedTs, eventBuffer_->front().t);
+                            droppedEvents += bufferedEvents;
+                            eventBuffer_->clear();
+                        }
+                        discardActiveSlice = true;
+                        activeSliceDiscarding_.store(true, std::memory_order_relaxed);
+                        activeSliceTimeoutCount_.fetch_add(1, std::memory_order_relaxed);
+                        Log::warn("Prophesee", "Active event slice exceeded its bound: coverage="
+                                  + std::to_string(coverageUs) + " us, projected_bytes="
+                                  + std::to_string(projectedBytes)
+                                  + ". Dropping CD events until the next trigger.");
+                    }
+
+                    firstDroppedTs = std::max<int64_t>(firstDroppedTs, lastTriggerTs_ + 1);
+                    appendPendingGap(firstDroppedTs, newestTs, droppedEvents,
+                                     EventDropReason::TriggerTimeout);
+                    cdDroppedEventCount_.fetch_add(droppedEvents, std::memory_order_relaxed);
+                    activeSliceTimeoutDroppedEvents_.fetch_add(
+                        droppedEvents, std::memory_order_relaxed);
+                    publishEventBufferStats();
+                    continue;
+                }
+
                 if (!eventBuffer_->empty() && !events.empty() &&
                     static_cast<int64_t>(events.front().t) < eventBuffer_->back().t) {
                     eventOrderBroken = true;
@@ -422,8 +481,11 @@ void PropheseeProcessor::slicerLoop() {
                 const int64_t copyStartUs = steadyNowUs();
                 const size_t requiredCapacity = eventBuffer_->size() + events.size();
                 if (requiredCapacity > eventBuffer_->capacity()) {
-                    const size_t geometricCapacity = eventBuffer_->capacity()
-                        + eventBuffer_->capacity() / 2;
+                    const size_t maxActiveEvents = static_cast<size_t>(
+                        MAX_ACTIVE_SLICE_BYTES / sizeof(CdEvent));
+                    const size_t geometricCapacity = std::min(
+                        maxActiveEvents,
+                        eventBuffer_->capacity() + eventBuffer_->capacity() / 2);
                     const size_t newCapacity = std::max({
                         requiredCapacity,
                         geometricCapacity,
@@ -573,6 +635,8 @@ void PropheseeProcessor::slicerLoop() {
 
         lastTriggerTs_ = marker.timestampUs;
         lastTriggerHostReceiptUs_ = marker.hostReceiptUs;
+        discardActiveSlice = false;
+        activeSliceDiscarding_.store(false, std::memory_order_relaxed);
         publishEventBufferStats();
     }
 }
@@ -838,6 +902,9 @@ void PropheseeProcessor::processingLoop() {
     uint64_t previousSlicerCopiedEvents = slicerCopiedEventCount_.load();
     uint64_t previousSlicerCopyDurationUs = slicerCopyDurationTotalUs_.load();
     uint64_t previousSlicerBufferGrowths = slicerBufferGrowthCount_.load();
+    uint64_t previousActiveSliceTimeouts = activeSliceTimeoutCount_.load();
+    uint64_t previousActiveSliceTimeoutDroppedEvents =
+        activeSliceTimeoutDroppedEvents_.load();
     uint64_t previousCallbackDurationTotalUs = cdCallbackDurationTotalUs_.load();
     std::array<uint64_t, CALLBACK_DURATION_BOUNDS_US.size()> previousHistogram{};
     for (size_t i = 0; i < previousHistogram.size(); ++i) {
@@ -865,6 +932,9 @@ void PropheseeProcessor::processingLoop() {
         const uint64_t slicerCopiedEvents = slicerCopiedEventCount_.load();
         const uint64_t slicerCopyDurationUs = slicerCopyDurationTotalUs_.load();
         const uint64_t slicerBufferGrowths = slicerBufferGrowthCount_.load();
+        const uint64_t activeSliceTimeouts = activeSliceTimeoutCount_.load();
+        const uint64_t activeSliceTimeoutDroppedEvents =
+            activeSliceTimeoutDroppedEvents_.load();
         const uint64_t callbackDurationTotalUs = cdCallbackDurationTotalUs_.load();
         const uint64_t sliceBufferAllocations =
             sliceBufferPool_->allocations.load(std::memory_order_relaxed);
@@ -892,6 +962,10 @@ void PropheseeProcessor::processingLoop() {
                                           - previousSlicerCopyDurationUs;
         const uint64_t windowSlicerBufferGrowths = slicerBufferGrowths
                                                  - previousSlicerBufferGrowths;
+        const uint64_t windowActiveSliceTimeouts = activeSliceTimeouts
+                                                 - previousActiveSliceTimeouts;
+        const uint64_t windowActiveSliceTimeoutDroppedEvents =
+            activeSliceTimeoutDroppedEvents - previousActiveSliceTimeoutDroppedEvents;
         const uint64_t windowCallbackUs = callbackDurationTotalUs
                                         - previousCallbackDurationTotalUs;
 
@@ -921,7 +995,8 @@ void PropheseeProcessor::processingLoop() {
                                      / EXPECTED_TRIGGER_INTERVAL_US;
         std::string lagLevel = "NORMAL";
         if (sourceLagUs > 5 * EXPECTED_TRIGGER_INTERVAL_US ||
-            windowCdSheds > 0 || windowSliceDrops > 0) {
+            windowCdSheds > 0 || windowSliceDrops > 0 ||
+            windowActiveSliceTimeouts > 0) {
             lagLevel = "OVERLOAD";
         } else if (sourceLagUs > 2 * EXPECTED_TRIGGER_INTERVAL_US) {
             lagLevel = "WARNING";
@@ -994,6 +1069,11 @@ void PropheseeProcessor::processingLoop() {
              .kv("Slicer buffer coverage", eventBufferCoverageUs_.load(), " us")
              .kv("Slicer bytes/peak", std::to_string(eventBufferBytes_.load()) + "/"
                                         + std::to_string(eventBufferPeakBytes_.load()))
+             .kv("Active slice shedding", activeSliceDiscarding_.load() ? "yes" : "no")
+             .kv("Active timeouts total/window", std::to_string(activeSliceTimeouts)
+                                                   + "/"
+                                                   + std::to_string(windowActiveSliceTimeouts))
+             .kv("Active timeout drop window", windowActiveSliceTimeoutDroppedEvents)
              .kv("Slices total/window", std::to_string(sliceCount) + "/"
                                           + std::to_string(windowSlices))
              .kv("Incomplete total/window", std::to_string(incompleteSlices) + "/"
@@ -1041,6 +1121,8 @@ void PropheseeProcessor::processingLoop() {
         previousSlicerCopiedEvents = slicerCopiedEvents;
         previousSlicerCopyDurationUs = slicerCopyDurationUs;
         previousSlicerBufferGrowths = slicerBufferGrowths;
+        previousActiveSliceTimeouts = activeSliceTimeouts;
+        previousActiveSliceTimeoutDroppedEvents = activeSliceTimeoutDroppedEvents;
         previousCallbackDurationTotalUs = callbackDurationTotalUs;
         monitorStart = now;
     }
@@ -1079,6 +1161,9 @@ void PropheseeProcessor::processingLoop() {
               + " slicer_copied_events=" + std::to_string(slicerCopiedEventCount_.load())
               + " slicer_copy_us=" + std::to_string(slicerCopyDurationTotalUs_.load())
               + " slicer_buffer_growths=" + std::to_string(slicerBufferGrowthCount_.load())
+              + " active_slice_timeouts=" + std::to_string(activeSliceTimeoutCount_.load())
+              + " active_slice_timeout_dropped_events="
+              + std::to_string(activeSliceTimeoutDroppedEvents_.load())
               + " slice_buffer_allocations="
               + std::to_string(sliceBufferPool_->allocations.load())
               + " slice_buffer_reuses="

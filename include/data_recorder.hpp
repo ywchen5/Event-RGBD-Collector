@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <chrono>
 #include <filesystem>
+#include <map>
 #include <vector>
 
 #include "sync_processor.hpp"
@@ -34,9 +35,9 @@ class CompType;
  *                …
  *
  *  Architecture (v3 – recorder-backpressure optimised):
- *    - One explicit sequential HDF5 writer. The linked HDF5 build is not
- *      assumed thread-safe, so multiple mutex-serialised workers add no
- *      HDF5 concurrency.
+ *    - A configurable HDF5 writer pool (four writers by default). Multiple
+ *      writers are intended for A/B throughput tests and are enabled only
+ *      when the linked HDF5 library reports thread-safe support.
  *    - Independent parallel image writers.
  *    - Contiguous uncompressed event datasets by default. This keeps the
  *      existing schema while removing gzip CPU and chunk-management cost.
@@ -62,10 +63,12 @@ public:
     /**
      * @param outputRoot      Root output directory (default: ./output).
      * @param hdf5StorageMode Event dataset storage policy.
+     * @param numHdf5Workers  Number of HDF5 writer threads (default: 4).
      * @param numImageWorkers Number of image writer threads.
      */
     explicit DataRecorder(const std::string &outputRoot = "./output",
                           Hdf5StorageMode hdf5StorageMode = Hdf5StorageMode::Contiguous,
+                          int numHdf5Workers = 4,
                           int numImageWorkers = 6);
     ~DataRecorder();
 
@@ -127,6 +130,12 @@ private:
         bool mjpgFallback = false;
     };
 
+    struct MetadataRecord {
+        uint64_t idx = 0;
+        std::string imageLines;
+        std::string csvRow;
+    };
+
     // ── One sequential HDF5 writer ─────────────────────────────────────
     void hdf5WorkerLoop();
     Hdf5WriteSample writeEventHdf5(const WriteTask &task,
@@ -136,6 +145,7 @@ private:
     // ── Image writer pool (fully parallel) ─────────────────────────────
     void imageWorkerLoop();
     ImageWriteSample writeImages(const WriteTask &task);
+    void submitMetadata(MetadataRecord record);
 
     // Session paths
     std::filesystem::path outputRoot_;
@@ -145,7 +155,8 @@ private:
 
     // HDF5 writer
     Hdf5StorageMode hdf5StorageMode_;
-    std::thread hdf5Worker_;
+    int numHdf5Workers_;
+    std::vector<std::thread> hdf5Workers_;
     std::deque<WriteTask> hdf5Queue_;
     std::mutex hdf5QueueMutex_;
     std::condition_variable hdf5QueueCv_;
@@ -201,8 +212,13 @@ private:
     std::atomic<MjpgDirectState> mjpgDirectState_{MjpgDirectState::Unverified};
     std::mutex mjpgValidationMutex_;
 
-    // Protect concurrent append to frame/images.txt
-    std::mutex imagesTxtMutex_;
+    // Image files are written in parallel and therefore finish out of order.
+    // Hold completed metadata by index and only append the longest contiguous
+    // prefix so the text files remain chronological.
+    std::mutex metadataMutex_;
+    std::map<uint64_t, MetadataRecord> pendingMetadata_;
+    uint64_t nextMetadataIdx_ = 0;
+    bool metadataHeaderWritten_ = false;
 
     // At most 1 drop-warning per second
     void emitDropWarning(EnqueueResult reason, size_t queueDepth, uint64_t queueBytes);
@@ -218,7 +234,7 @@ private:
     static const char *storageModeName(Hdf5StorageMode mode);
     static const char *enqueueResultName(EnqueueResult result);
 
-    static constexpr size_t MAX_HDF5_QUEUE  = 200;
+    static constexpr size_t MAX_HDF5_QUEUE  = 256;
     static constexpr size_t MAX_IMAGE_QUEUE = 400;
     static constexpr uint64_t MAX_HDF5_QUEUE_BYTES = 3ULL * 1024 * 1024 * 1024;
     static constexpr uint64_t MAX_IMAGE_QUEUE_BYTES = 2ULL * 1024 * 1024 * 1024;

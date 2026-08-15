@@ -53,6 +53,7 @@ $env:PATH="D:\ywchen\Event-RGBD-Collector\thirdparty\OrbbecSDK\bin;C:\Program Fi
 
 Useful options:
 
+- `--hdf5-workers 1|2|3|4` (default `4`; use `1` for conservative fallback or A/B tests)
 - `--color-auto-exposure 0|1`
 - `--color-exposure N`
 - `--color-gain N`

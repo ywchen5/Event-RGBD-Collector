@@ -41,9 +41,11 @@ uint64_t elapsedUs(std::chrono::steady_clock::time_point begin,
 
 DataRecorder::DataRecorder(const std::string &outputRoot,
                            Hdf5StorageMode hdf5StorageMode,
+                           int numHdf5Workers,
                            int numImageWorkers)
     : outputRoot_(outputRoot)
     , hdf5StorageMode_(hdf5StorageMode)
+    , numHdf5Workers_(std::max(1, numHdf5Workers))
     , numImageWorkers_(numImageWorkers)
 {
 }
@@ -117,20 +119,39 @@ void DataRecorder::start() {
         pendingHdf5Samples_.clear();
         pendingImageSamples_.clear();
     }
+    {
+        std::lock_guard<std::mutex> lk(metadataMutex_);
+        pendingMetadata_.clear();
+        nextMetadataIdx_ = 0;
+        metadataHeaderWritten_ = false;
+    }
     mjpgDirectState_.store(MjpgDirectState::Unverified);
     lastDropWarnTime_ = std::chrono::steady_clock::now();
     lastStatsTime_ = lastDropWarnTime_;
 
-    hdf5Worker_ = std::thread(&DataRecorder::hdf5WorkerLoop, this);
+    hbool_t hdf5Threadsafe = false;
+    const herr_t threadSafeStatus = H5is_library_threadsafe(&hdf5Threadsafe);
+    if (numHdf5Workers_ > 1 && (threadSafeStatus < 0 || !hdf5Threadsafe)) {
+        Log::warn("Recorder", "Linked HDF5 library is not thread-safe; "
+                  "falling back to 1 HDF5 writer.");
+        numHdf5Workers_ = 1;
+    }
+
+    hdf5Workers_.reserve(numHdf5Workers_);
+    for (int i = 0; i < numHdf5Workers_; ++i) {
+        hdf5Workers_.emplace_back(&DataRecorder::hdf5WorkerLoop, this);
+    }
 
     imageWorkers_.reserve(numImageWorkers_);
     for (int i = 0; i < numImageWorkers_; ++i) {
         imageWorkers_.emplace_back(&DataRecorder::imageWorkerLoop, this);
     }
 
-    Log::info("Recorder", "Started with 1 sequential HDF5 + "
+    Log::info("Recorder", "Started with " + std::to_string(numHdf5Workers_)
+             + " HDF5 + "
              + std::to_string(numImageWorkers_) + " image writer threads. HDF5 storage="
-             + storageModeName(hdf5StorageMode_) + ".");
+             + storageModeName(hdf5StorageMode_) + ", library_threadsafe="
+             + ((threadSafeStatus >= 0 && hdf5Threadsafe) ? "true" : "false") + ".");
 }
 
 void DataRecorder::stop() {
@@ -148,12 +169,25 @@ void DataRecorder::stop() {
     hdf5QueueCv_.notify_all();
     imageQueueCv_.notify_all();
 
-    if (hdf5Worker_.joinable()) hdf5Worker_.join();
+    for (auto &w : hdf5Workers_) {
+        if (w.joinable()) w.join();
+    }
+    hdf5Workers_.clear();
 
     for (auto &w : imageWorkers_) {
         if (w.joinable()) w.join();
     }
     imageWorkers_.clear();
+
+    {
+        std::lock_guard<std::mutex> lk(metadataMutex_);
+        if (!pendingMetadata_.empty()) {
+            Log::error("Recorder", "Ordered metadata flush stopped with "
+                       + std::to_string(pendingMetadata_.size())
+                       + " record(s) waiting at idx="
+                       + std::to_string(nextMetadataIdx_) + ".");
+        }
+    }
 
     running_.store(false);
     maybeLogStats(true);
@@ -358,6 +392,7 @@ void DataRecorder::maybeLogStats(bool force) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2)
         << "mode=" << storageModeName(hdf5StorageMode_)
+        << " h5_workers=" << numHdf5Workers_
         << " window=" << windowSec << "s"
         << " h5=" << latencies.size() << " (" << latencies.size() / windowSec << "/s)"
         << " events=" << events / windowSec / 1e6 << " Mev/s"
@@ -471,7 +506,6 @@ DataRecorder::EnqueueResult DataRecorder::enqueue(const SyncedPair &pair) {
     std::lock_guard<std::mutex> producerLock(enqueueMutex_);
     if (!running_.load() || stopRequested_.load()) return EnqueueResult::NotRunning;
 
-    const uint64_t idx = recordIdx_.fetch_add(1);
     const uint64_t eventBytes = retainedEventBytes(pair.events);
     const uint64_t imageBytes = retainedImageBytes(pair.orbbec);
 
@@ -509,6 +543,11 @@ DataRecorder::EnqueueResult DataRecorder::enqueue(const SyncedPair &pair) {
         maybeLogStats();
         return result;
     }
+
+    // Only accepted pairs receive an on-disk index. Keeping the recorded
+    // sequence contiguous lets the ordered metadata committer make progress
+    // even when Recorder backpressure intentionally drops a whole pair.
+    const uint64_t idx = recordIdx_.fetch_add(1);
 
     WriteTask hdf5Task;
     hdf5Task.idx = idx;
@@ -748,6 +787,70 @@ DataRecorder::Hdf5WriteSample DataRecorder::writeEventHdf5(
 //  Image writing (RGB JPEG + Depth PNG) – no mutex needed
 // ============================================================================
 
+void DataRecorder::submitMetadata(MetadataRecord record) {
+    std::lock_guard<std::mutex> lock(metadataMutex_);
+    const uint64_t submittedIdx = record.idx;
+    const auto inserted = pendingMetadata_.emplace(submittedIdx, std::move(record));
+    if (!inserted.second) {
+        Log::error("Recorder", "Duplicate image metadata idx="
+                   + std::to_string(submittedIdx) + ".");
+        return;
+    }
+
+    if (pendingMetadata_.find(nextMetadataIdx_) == pendingMetadata_.end()) return;
+
+    const std::filesystem::path imagesPath = frameDir_ / "images.txt";
+    const std::filesystem::path csvPath = frameDir_ / "sync_timestamps.csv";
+    std::ofstream imagesOfs(imagesPath.string(), std::ios::app);
+    std::ofstream csvOfs(csvPath.string(), std::ios::app);
+    if (!imagesOfs || !csvOfs) {
+        if (!imagesOfs) {
+            Log::error("Recorder", "Failed to open images.txt for ordered append: "
+                       + imagesPath.string());
+        }
+        if (!csvOfs) {
+            Log::error("Recorder", "Failed to open sync_timestamps.csv for ordered append: "
+                       + csvPath.string());
+        }
+        return;
+    }
+
+    if (!metadataHeaderWritten_) {
+        csvOfs << "idx,seq_num,rgb_file,depth_file,"
+               << "color_idx,depth_idx,raw_color_idx,raw_depth_idx,orbbec_produced_seq,"
+               << "event_slice_seq,event_trigger_start_seq,event_trigger_end_seq,event_count,"
+               << "applied_rgb_frame_offset,"
+               << "orbbec_host_arrival_us,event_trigger_start_host_us,event_trigger_end_host_us,"
+               << "orbbec_host_minus_trigger_start_us,orbbec_host_minus_trigger_end_us,"
+               << "rgb_raw_ts_us,depth_raw_ts_us,"
+               << "rgb_mapped_event_ts_us,depth_mapped_event_ts_us,"
+               << "event_start_ts_us,event_end_ts_us,"
+               << "delta_orbbec_to_event_us,event_minus_rgb_mapped_us,"
+               << "depth_minus_rgb_raw_us,depth_minus_rgb_mapped_us\n";
+        metadataHeaderWritten_ = true;
+    }
+
+    while (true) {
+        auto it = pendingMetadata_.find(nextMetadataIdx_);
+        if (it == pendingMetadata_.end()) break;
+        imagesOfs << it->second.imageLines;
+        csvOfs << it->second.csvRow;
+        pendingMetadata_.erase(it);
+        ++nextMetadataIdx_;
+    }
+
+    imagesOfs.close();
+    csvOfs.close();
+    if (!imagesOfs.good()) {
+        Log::error("Recorder", "images.txt ordered append failed near idx="
+                   + std::to_string(nextMetadataIdx_ == 0 ? 0 : nextMetadataIdx_ - 1) + ".");
+    }
+    if (!csvOfs.good()) {
+        Log::error("Recorder", "sync_timestamps.csv ordered append failed near idx="
+                   + std::to_string(nextMetadataIdx_ == 0 ? 0 : nextMetadataIdx_ - 1) + ".");
+    }
+}
+
 DataRecorder::ImageWriteSample DataRecorder::writeImages(const WriteTask &task) {
     ImageWriteSample sample;
     const auto totalStart = std::chrono::steady_clock::now();
@@ -923,99 +1026,72 @@ DataRecorder::ImageWriteSample DataRecorder::writeImages(const WriteTask &task) 
     }
 
     const auto metadataStart = std::chrono::steady_clock::now();
-
-    // Append images.txt with the actual Orbbec timestamps for each image.
-    // A still image has one SDK timestamp rather than an interval, so the
-    // start/end fields are both set to that image's own timestamp.
     try {
-        std::lock_guard<std::mutex> lk(imagesTxtMutex_);
-        std::string listPath = (frameDir_ / "images.txt").string();
-        std::ofstream ofs(listPath, std::ios::app);
-        if (ofs) {
-            if (wroteRgb) {
-                uint64_t ts = task.orbbec.colorTimestampUs;
-                ofs << std::filesystem::path(writtenRgbPath).filename().string()
-                    << " " << ts << " " << ts << "\n";
-            }
-            if (wroteDepth) {
-                uint64_t ts = task.orbbec.depthTimestampUs;
-                ofs << std::filesystem::path(writtenDepthPath).filename().string()
-                    << " " << ts << " " << ts << "\n";
-            }
-            ofs.close();
-        } else {
-            Log::error("Recorder", "Failed to open images.txt for append: " + listPath);
+        MetadataRecord record;
+        record.idx = task.idx;
+
+        std::ostringstream imageLines;
+        if (wroteRgb) {
+            const uint64_t ts = task.orbbec.colorTimestampUs;
+            imageLines << std::filesystem::path(writtenRgbPath).filename().string()
+                       << " " << ts << " " << ts << "\n";
         }
+        if (wroteDepth) {
+            const uint64_t ts = task.orbbec.depthTimestampUs;
+            imageLines << std::filesystem::path(writtenDepthPath).filename().string()
+                       << " " << ts << " " << ts << "\n";
+        }
+        record.imageLines = imageLines.str();
+
+        const std::string rgbFile = wroteRgb
+            ? std::filesystem::path(writtenRgbPath).filename().string() : "";
+        const std::string depthFile = wroteDepth
+            ? std::filesystem::path(writtenDepthPath).filename().string() : "";
+        const int64_t depthMinusRgbRaw =
+            static_cast<int64_t>(task.orbbec.depthTimestampUs)
+            - static_cast<int64_t>(task.orbbec.colorTimestampUs);
+        const int64_t depthMinusRgbMapped =
+            task.mappedDepthTimestampUs - task.mappedColorTimestampUs;
+        const int64_t orbHostMinusTriggerStart =
+            task.orbbec.hostArrivalTimestampUs - task.events.triggerStartHostReceiptUs;
+        const int64_t orbHostMinusTriggerEnd =
+            task.orbbec.hostArrivalTimestampUs - task.events.triggerEndHostReceiptUs;
+
+        std::ostringstream csvRow;
+        csvRow << task.idx << ","
+               << task.seqNum << ","
+               << rgbFile << ","
+               << depthFile << ","
+               << task.orbbec.colorFrameIndex << ","
+               << task.orbbec.depthFrameIndex << ","
+               << task.orbbec.rawColorFrameIndex << ","
+               << task.orbbec.rawDepthFrameIndex << ","
+               << task.orbbec.producedSeq << ","
+               << task.events.sliceSeq << ","
+               << task.events.triggerStartSeq << ","
+               << task.events.triggerEndSeq << ","
+               << task.eventCount << ","
+               << task.appliedRgbFrameOffset << ","
+               << task.orbbec.hostArrivalTimestampUs << ","
+               << task.events.triggerStartHostReceiptUs << ","
+               << task.events.triggerEndHostReceiptUs << ","
+               << orbHostMinusTriggerStart << ","
+               << orbHostMinusTriggerEnd << ","
+               << task.orbbec.colorTimestampUs << ","
+               << task.orbbec.depthTimestampUs << ","
+               << task.mappedColorTimestampUs << ","
+               << task.mappedDepthTimestampUs << ","
+               << task.eventStartTs << ","
+               << task.eventEndTs << ","
+               << task.deltaOrbToEvsUs << ","
+               << task.clockDiffUs << ","
+               << depthMinusRgbRaw << ","
+               << depthMinusRgbMapped << "\n";
+        record.csvRow = csvRow.str();
+        submitMetadata(std::move(record));
     }
     catch (const std::exception &e) {
-        Log::error("Recorder", "images.txt write error for " + idxStr + ": " + e.what());
-    }
-
-    // Append a machine-readable timestamp diagnostic file.  The mapped_* fields
-    // are Orbbec hardware timestamps transformed into the event-camera timeline.
-    try {
-        std::lock_guard<std::mutex> lk(imagesTxtMutex_);
-        std::filesystem::path csvPath = frameDir_ / "sync_timestamps.csv";
-        const bool writeHeader = !std::filesystem::exists(csvPath);
-        std::ofstream ofs(csvPath.string(), std::ios::app);
-        if (ofs) {
-            if (writeHeader) {
-                ofs << "idx,seq_num,rgb_file,depth_file,"
-                    << "color_idx,depth_idx,raw_color_idx,raw_depth_idx,orbbec_produced_seq,"
-                    << "event_slice_seq,event_trigger_start_seq,event_trigger_end_seq,event_count,"
-                    << "applied_rgb_frame_offset,"
-                    << "orbbec_host_arrival_us,event_trigger_start_host_us,event_trigger_end_host_us,"
-                    << "orbbec_host_minus_trigger_start_us,orbbec_host_minus_trigger_end_us,"
-                    << "rgb_raw_ts_us,depth_raw_ts_us,"
-                    << "rgb_mapped_event_ts_us,depth_mapped_event_ts_us,"
-                    << "event_start_ts_us,event_end_ts_us,"
-                    << "delta_orbbec_to_event_us,event_minus_rgb_mapped_us,"
-                    << "depth_minus_rgb_raw_us,depth_minus_rgb_mapped_us\n";
-            }
-            const int64_t depthMinusRgbRaw =
-                static_cast<int64_t>(task.orbbec.depthTimestampUs)
-                - static_cast<int64_t>(task.orbbec.colorTimestampUs);
-            const int64_t depthMinusRgbMapped =
-                task.mappedDepthTimestampUs - task.mappedColorTimestampUs;
-            const int64_t orbHostMinusTriggerStart =
-                task.orbbec.hostArrivalTimestampUs - task.events.triggerStartHostReceiptUs;
-            const int64_t orbHostMinusTriggerEnd =
-                task.orbbec.hostArrivalTimestampUs - task.events.triggerEndHostReceiptUs;
-            ofs << task.idx << ","
-                << task.seqNum << ","
-                << (wroteRgb ? std::filesystem::path(writtenRgbPath).filename().string() : "") << ","
-                << (wroteDepth ? std::filesystem::path(writtenDepthPath).filename().string() : "") << ","
-                << task.orbbec.colorFrameIndex << ","
-                << task.orbbec.depthFrameIndex << ","
-                << task.orbbec.rawColorFrameIndex << ","
-                << task.orbbec.rawDepthFrameIndex << ","
-                << task.orbbec.producedSeq << ","
-                << task.events.sliceSeq << ","
-                << task.events.triggerStartSeq << ","
-                << task.events.triggerEndSeq << ","
-                << task.eventCount << ","
-                << task.appliedRgbFrameOffset << ","
-                << task.orbbec.hostArrivalTimestampUs << ","
-                << task.events.triggerStartHostReceiptUs << ","
-                << task.events.triggerEndHostReceiptUs << ","
-                << orbHostMinusTriggerStart << ","
-                << orbHostMinusTriggerEnd << ","
-                << task.orbbec.colorTimestampUs << ","
-                << task.orbbec.depthTimestampUs << ","
-                << task.mappedColorTimestampUs << ","
-                << task.mappedDepthTimestampUs << ","
-                << task.eventStartTs << ","
-                << task.eventEndTs << ","
-                << task.deltaOrbToEvsUs << ","
-                << task.clockDiffUs << ","
-                << depthMinusRgbRaw << ","
-                << depthMinusRgbMapped << "\n";
-        } else {
-            Log::error("Recorder", "Failed to open sync_timestamps.csv for append: " + csvPath.string());
-        }
-    }
-    catch (const std::exception &e) {
-        Log::error("Recorder", "sync_timestamps.csv write error for " + idxStr + ": " + e.what());
+        Log::error("Recorder", "Metadata commit error for " + idxStr + ": " + e.what());
     }
 
     sample.metadataWriteUs = elapsedUs(

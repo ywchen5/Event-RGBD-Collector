@@ -46,6 +46,7 @@ enum class EventDropReason : uint8_t {
     None = 0,
     CdQueueOverflow,
     ChunkPoolExhausted,
+    TriggerTimeout,
     UnknownInputGap
 };
 
@@ -54,6 +55,7 @@ inline const char *eventDropReasonName(EventDropReason reason) {
     case EventDropReason::None: return "none";
     case EventDropReason::CdQueueOverflow: return "cd_queue_overflow";
     case EventDropReason::ChunkPoolExhausted: return "chunk_pool_exhausted";
+    case EventDropReason::TriggerTimeout: return "trigger_timeout";
     case EventDropReason::UnknownInputGap: return "unknown_input_gap";
     }
     return "unknown";
@@ -243,6 +245,12 @@ private:
     static constexpr size_t INITIAL_SLICE_EVENT_CAPACITY =
         CD_CHUNK_EVENT_CAPACITY * 12;
     static constexpr size_t MAX_CACHED_SLICE_BUFFERS = 8;
+    // A missing trigger must not turn the current, not-yet-closed slice into
+    // an unbounded event accumulator. Five nominal frame periods tolerate
+    // normal scheduling jitter while still bounding recovery latency. The
+    // byte limit is an independent guard for unusually high event rates.
+    static constexpr int64_t MAX_ACTIVE_SLICE_COVERAGE_US = 5 * 33333;
+    static constexpr uint64_t MAX_ACTIVE_SLICE_BYTES = 64ULL * 1024ULL * 1024ULL;
 
     struct SliceBufferPoolState {
         std::mutex mutex;
@@ -323,6 +331,9 @@ private:
     std::atomic<uint64_t> slicerCopyDurationTotalUs_{0};
     std::atomic<int64_t>  slicerCopyDurationWindowMaxUs_{0};
     std::atomic<uint64_t> slicerBufferGrowthCount_{0};
+    std::atomic<bool>     activeSliceDiscarding_{false};
+    std::atomic<uint64_t> activeSliceTimeoutCount_{0};
+    std::atomic<uint64_t> activeSliceTimeoutDroppedEvents_{0};
 
     std::atomic<uint64_t> cdQueueChunkCount_{0};
     std::atomic<uint64_t> cdQueueEventCount_{0};

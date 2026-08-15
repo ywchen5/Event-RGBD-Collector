@@ -165,6 +165,7 @@ static std::string getPositional(int argc, char *argv[]) {
             std::strcmp(argv[i], "--rgb-event-offset-us") == 0 ||
             std::strcmp(argv[i], "--rgb-event-offset-frames") == 0 ||
             std::strcmp(argv[i], "--hdf5-storage") == 0 ||
+            std::strcmp(argv[i], "--hdf5-workers") == 0 ||
             std::strcmp(argv[i], "--color-format") == 0 ||
             std::strcmp(argv[i], "--color-auto-exposure") == 0 ||
             std::strcmp(argv[i], "--color-exposure") == 0 ||
@@ -347,6 +348,11 @@ int main(int argc, char *argv[]) {
                              getFlagValue(argc, argv, "-o", "./output"));
     int64_t maxSyncedPairs = getInt64FlagValue(argc, argv, "--max-synced-pairs", 0);
     int64_t stopAfterTriggers = getInt64FlagValue(argc, argv, "--stop-after-triggers", 0);
+    int64_t hdf5Workers = getInt64FlagValue(argc, argv, "--hdf5-workers", 4);
+    if (hdf5Workers < 1 || hdf5Workers > 4) {
+        Log::warn("Main", "--hdf5-workers must be in [1, 4]. Using 1.");
+        hdf5Workers = 1;
+    }
     std::string rawFile = getPositional(argc, argv);
 
     if (storeEnabled) {
@@ -420,7 +426,8 @@ int main(int argc, char *argv[]) {
     std::unique_ptr<DataRecorder> recorder;
     if (storeEnabled && hasEventCam) {
         recorder = std::make_unique<DataRecorder>(
-            outputRoot, parseHdf5StorageMode(argc, argv));
+            outputRoot, parseHdf5StorageMode(argc, argv),
+            static_cast<int>(hdf5Workers));
         recorder->start();
         const std::string sessionLogPath = recorder->sessionPath() + "/session.log";
         if (Log::setFile(sessionLogPath)) {
