@@ -3,7 +3,7 @@
   "capture": {
     "store": 1,
     "display": 1,
-    "output": "D:/ywchen/data/data819"
+    "output": "./output"
   },
   "color": {
     "auto_exposure": 0,
