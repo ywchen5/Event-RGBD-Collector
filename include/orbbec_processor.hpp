@@ -41,10 +41,15 @@ struct OrbbecColorControlConfig {
     std::optional<bool> autoExposure;
     std::optional<int32_t> exposure;
     std::optional<int32_t> gain;
+    std::optional<int32_t> brightness;
     std::optional<bool> autoWhiteBalance;
     std::optional<int32_t> whiteBalance;
+    std::optional<int32_t> sharpness;
+    std::optional<int32_t> saturation;
+    std::optional<int32_t> contrast;
     std::optional<int32_t> autoExposurePriority;
     std::optional<int32_t> powerLineFrequency;
+    std::optional<bool> hdr;
 };
 
 /**

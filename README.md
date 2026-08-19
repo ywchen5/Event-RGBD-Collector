@@ -40,27 +40,39 @@ diagnostics, pass either a microsecond value or a frame count:
 .\scanner_cpp_optim.exe --store --output D:\ywchen\data_out --rgb-event-offset-us 66666
 ```
 
-For RGB timing diagnostics, the collector logs Orbbec color exposure-related
-device properties at startup and can force manual color settings:
+Production capture settings are stored in
+[`config/capture_config.json`](config/capture_config.json) and are read at
+runtime. From `build\\Release`, run:
 
 ```powershell
 Set-Location D:\ywchen\Event-RGBD-Collector\build\Release
 $env:PATH="D:\ywchen\Event-RGBD-Collector\thirdparty\OrbbecSDK\bin;C:\Program Files\Prophesee\bin;C:\Program Files\Prophesee\third_party\bin;C:\Windows\System32;C:\Windows"
-.\scanner_cpp_optim.exe --store --output D:\ywchen\data_out `
-  --color-auto-exposure 0 --color-exposure 100 --color-gain 32 `
-  --color-auto-white-balance 0 --color-white-balance 4600
+.\scanner_cpp_optim.exe --config ..\..\config\capture_config.json
+```
+
+Explicit command-line options override values from the JSON file. For example:
+
+```powershell
+.\scanner_cpp_optim.exe --config ..\..\config\capture_config.json --color-gain 30
 ```
 
 Useful options:
 
 - `--hdf5-workers 1|2|3|4` (default `4`; use `1` for conservative fallback or A/B tests)
+- `--config PATH`
+- `--store`, `--no-store`, `--display`, `--no-display`
 - `--color-auto-exposure 0|1`
 - `--color-exposure N`
 - `--color-gain N`
+- `--color-brightness N`
 - `--color-auto-white-balance 0|1`
 - `--color-white-balance N`
+- `--color-sharpness N`
+- `--color-saturation N`
+- `--color-contrast N`
 - `--color-auto-exposure-priority N`
 - `--color-power-line-frequency N`
+- `--color-hdr 0|1`
 - `--color-format MJPG|BGR|RGB|YUYV|UYVY|NV12`
 
 Use the startup log ranges and the read-back snapshot as the source of truth for

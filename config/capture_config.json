@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "capture": {
+    "store": 1,
+    "display": 1,
+    "output": "D:/ywchen/data/data819"
+  },
+  "color": {
+    "auto_exposure": 0,
+    "exposure": 100,
+    "gain": 32,
+    "auto_white_balance": 0,
+    "white_balance": 4600,
+    "brightness": 10,
+    "sharpness": 24,
+    "saturation": 64,
+    "contrast": 50,
+    "power_line_frequency": 1,
+    "hdr": 0
+  }
+}

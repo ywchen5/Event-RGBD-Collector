@@ -371,12 +371,6 @@ void OrbbecProcessor::applyColorControl() {
                 Log::warn("Orbbec", name + " is not writable on this device.");
                 return;
             }
-            try {
-                const auto range = device_->getIntPropertyRange(id);
-                Log::info("Orbbec", name + " range before set: " + intRangeToString(range));
-            }
-            catch (...) {
-            }
             device_->setIntProperty(id, value);
             Log::info("Orbbec", "Set " + name + "=" + std::to_string(value));
         }
@@ -394,11 +388,23 @@ void OrbbecProcessor::applyColorControl() {
     if (colorControl_.gain) {
         setInt(OB_PROP_COLOR_GAIN_INT, *colorControl_.gain, "color_gain");
     }
+    if (colorControl_.brightness) {
+        setInt(OB_PROP_COLOR_BRIGHTNESS_INT, *colorControl_.brightness, "color_brightness");
+    }
     if (colorControl_.autoWhiteBalance) {
         setBool(OB_PROP_COLOR_AUTO_WHITE_BALANCE_BOOL, *colorControl_.autoWhiteBalance, "color_auto_white_balance");
     }
     if (colorControl_.whiteBalance) {
         setInt(OB_PROP_COLOR_WHITE_BALANCE_INT, *colorControl_.whiteBalance, "color_white_balance");
+    }
+    if (colorControl_.sharpness) {
+        setInt(OB_PROP_COLOR_SHARPNESS_INT, *colorControl_.sharpness, "color_sharpness");
+    }
+    if (colorControl_.saturation) {
+        setInt(OB_PROP_COLOR_SATURATION_INT, *colorControl_.saturation, "color_saturation");
+    }
+    if (colorControl_.contrast) {
+        setInt(OB_PROP_COLOR_CONTRAST_INT, *colorControl_.contrast, "color_contrast");
     }
     if (colorControl_.autoExposurePriority) {
         setInt(OB_PROP_COLOR_AUTO_EXPOSURE_PRIORITY_INT, *colorControl_.autoExposurePriority, "color_auto_exposure_priority");
@@ -406,15 +412,23 @@ void OrbbecProcessor::applyColorControl() {
     if (colorControl_.powerLineFrequency) {
         setInt(OB_PROP_COLOR_POWER_LINE_FREQUENCY_INT, *colorControl_.powerLineFrequency, "color_power_line_frequency");
     }
+    if (colorControl_.hdr) {
+        setBool(OB_PROP_COLOR_HDR_BOOL, *colorControl_.hdr, "color_hdr");
+    }
 
     Log::info("Orbbec", "Color property snapshot after config: auto_exposure="
               + std::to_string(readBoolPropertyOrDefault(OB_PROP_COLOR_AUTO_EXPOSURE_BOOL))
               + " exposure=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_EXPOSURE_INT))
               + " gain=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_GAIN_INT))
+              + " brightness=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_BRIGHTNESS_INT))
               + " auto_wb=" + std::to_string(readBoolPropertyOrDefault(OB_PROP_COLOR_AUTO_WHITE_BALANCE_BOOL))
               + " wb=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_WHITE_BALANCE_INT))
+              + " sharpness=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_SHARPNESS_INT))
+              + " saturation=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_SATURATION_INT))
+              + " contrast=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_CONTRAST_INT))
               + " ae_priority=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_AUTO_EXPOSURE_PRIORITY_INT))
-              + " power_line_frequency=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_POWER_LINE_FREQUENCY_INT)));
+              + " power_line_frequency=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_POWER_LINE_FREQUENCY_INT))
+              + " hdr=" + std::to_string(readBoolPropertyOrDefault(OB_PROP_COLOR_HDR_BOOL)));
 }
 
 int32_t OrbbecProcessor::readIntPropertyOrDefault(OBPropertyID propertyId, int32_t defaultValue) const {

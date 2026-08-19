@@ -20,7 +20,10 @@
 #include <optional>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <limits>
 #include <sstream>
+#include <stdexcept>
 
 // OpenCV for visualisation
 #include <opencv2/core.hpp>
@@ -80,7 +83,12 @@ static std::optional<int32_t> getOptionalInt32FlagValue(int argc, char *argv[], 
     }
 
     try {
-        return static_cast<int32_t>(std::stol(value));
+        const int64_t parsed = std::stoll(value);
+        if (parsed < std::numeric_limits<int32_t>::min()
+            || parsed > std::numeric_limits<int32_t>::max()) {
+            throw std::out_of_range("int32");
+        }
+        return static_cast<int32_t>(parsed);
     }
     catch (const std::exception &) {
         Log::warn("Main", std::string("Invalid integer for ") + flag + ": " + value + ".");
@@ -92,6 +100,76 @@ static std::optional<bool> getOptionalBoolFlagValue(int argc, char *argv[], cons
     auto value = getOptionalInt32FlagValue(argc, argv, flag);
     if (!value) return std::nullopt;
     return *value != 0;
+}
+
+struct CaptureFileConfig {
+    std::optional<bool> store;
+    std::optional<bool> display;
+    std::optional<std::string> outputRoot;
+    OrbbecColorControlConfig color;
+};
+
+static std::optional<int32_t> getConfigInt32(const cv::FileNode &parent,
+                                             const char *key) {
+    const cv::FileNode node = parent[key];
+    if (node.empty()) return std::nullopt;
+
+    const double raw = static_cast<double>(node);
+    if (!std::isfinite(raw) || std::floor(raw) != raw
+        || raw < std::numeric_limits<int32_t>::min()
+        || raw > std::numeric_limits<int32_t>::max()) {
+        throw std::runtime_error(std::string("Config key '") + key
+                                 + "' must be a 32-bit integer.");
+    }
+    return static_cast<int32_t>(raw);
+}
+
+static std::optional<bool> getConfigBool(const cv::FileNode &parent,
+                                         const char *key) {
+    const auto value = getConfigInt32(parent, key);
+    if (!value) return std::nullopt;
+    if (*value != 0 && *value != 1) {
+        throw std::runtime_error(std::string("Config key '") + key
+                                 + "' must be 0 or 1.");
+    }
+    return *value != 0;
+}
+
+static CaptureFileConfig loadCaptureConfig(const std::string &path) {
+    cv::FileStorage storage(path, cv::FileStorage::READ);
+    if (!storage.isOpened()) {
+        throw std::runtime_error("Could not open config file: " + path);
+    }
+
+    CaptureFileConfig cfg;
+    const cv::FileNode capture = storage["capture"];
+    if (!capture.empty()) {
+        cfg.store = getConfigBool(capture, "store");
+        cfg.display = getConfigBool(capture, "display");
+        const cv::FileNode output = capture["output"];
+        if (!output.empty()) cfg.outputRoot = static_cast<std::string>(output);
+    }
+
+    const cv::FileNode color = storage["color"];
+    if (!color.empty()) {
+        cfg.color.autoExposure = getConfigBool(color, "auto_exposure");
+        cfg.color.exposure = getConfigInt32(color, "exposure");
+        cfg.color.gain = getConfigInt32(color, "gain");
+        cfg.color.brightness = getConfigInt32(color, "brightness");
+        cfg.color.autoWhiteBalance = getConfigBool(color, "auto_white_balance");
+        cfg.color.whiteBalance = getConfigInt32(color, "white_balance");
+        cfg.color.sharpness = getConfigInt32(color, "sharpness");
+        cfg.color.saturation = getConfigInt32(color, "saturation");
+        cfg.color.contrast = getConfigInt32(color, "contrast");
+        cfg.color.powerLineFrequency = getConfigInt32(color, "power_line_frequency");
+        cfg.color.hdr = getConfigBool(color, "hdr");
+    }
+    return cfg;
+}
+
+template<typename T>
+static void applyOverride(std::optional<T> &target, std::optional<T> value) {
+    if (value) target = value;
 }
 
 static void applyColorFormatFlag(int argc, char *argv[], OrbbecColorControlConfig &cfg) {
@@ -123,17 +201,22 @@ static void applyColorFormatFlag(int argc, char *argv[], OrbbecColorControlConfi
     cfg.colorFormatName = fmt;
 }
 
-static OrbbecColorControlConfig parseColorControlConfig(int argc, char *argv[]) {
-    OrbbecColorControlConfig cfg;
+static OrbbecColorControlConfig parseColorControlConfig(
+        int argc, char *argv[], OrbbecColorControlConfig cfg = {}) {
     applyColorFormatFlag(argc, argv, cfg);
 
-    cfg.autoExposure = getOptionalBoolFlagValue(argc, argv, "--color-auto-exposure");
-    cfg.exposure = getOptionalInt32FlagValue(argc, argv, "--color-exposure");
-    cfg.gain = getOptionalInt32FlagValue(argc, argv, "--color-gain");
-    cfg.autoWhiteBalance = getOptionalBoolFlagValue(argc, argv, "--color-auto-white-balance");
-    cfg.whiteBalance = getOptionalInt32FlagValue(argc, argv, "--color-white-balance");
-    cfg.autoExposurePriority = getOptionalInt32FlagValue(argc, argv, "--color-auto-exposure-priority");
-    cfg.powerLineFrequency = getOptionalInt32FlagValue(argc, argv, "--color-power-line-frequency");
+    applyOverride(cfg.autoExposure, getOptionalBoolFlagValue(argc, argv, "--color-auto-exposure"));
+    applyOverride(cfg.exposure, getOptionalInt32FlagValue(argc, argv, "--color-exposure"));
+    applyOverride(cfg.gain, getOptionalInt32FlagValue(argc, argv, "--color-gain"));
+    applyOverride(cfg.brightness, getOptionalInt32FlagValue(argc, argv, "--color-brightness"));
+    applyOverride(cfg.autoWhiteBalance, getOptionalBoolFlagValue(argc, argv, "--color-auto-white-balance"));
+    applyOverride(cfg.whiteBalance, getOptionalInt32FlagValue(argc, argv, "--color-white-balance"));
+    applyOverride(cfg.sharpness, getOptionalInt32FlagValue(argc, argv, "--color-sharpness"));
+    applyOverride(cfg.saturation, getOptionalInt32FlagValue(argc, argv, "--color-saturation"));
+    applyOverride(cfg.contrast, getOptionalInt32FlagValue(argc, argv, "--color-contrast"));
+    applyOverride(cfg.autoExposurePriority, getOptionalInt32FlagValue(argc, argv, "--color-auto-exposure-priority"));
+    applyOverride(cfg.powerLineFrequency, getOptionalInt32FlagValue(argc, argv, "--color-power-line-frequency"));
+    applyOverride(cfg.hdr, getOptionalBoolFlagValue(argc, argv, "--color-hdr"));
 
     return cfg;
 }
@@ -157,8 +240,11 @@ static std::string getPositional(int argc, char *argv[]) {
     for (int i = 1; i < argc; ++i) {
         // Skip known flags and their values
         if (std::strcmp(argv[i], "--store") == 0) continue;
+        if (std::strcmp(argv[i], "--no-store") == 0) continue;
+        if (std::strcmp(argv[i], "--display") == 0) continue;
         if (std::strcmp(argv[i], "--no-display") == 0) continue;
-        if (std::strcmp(argv[i], "--output") == 0 ||
+        if (std::strcmp(argv[i], "--config") == 0 ||
+            std::strcmp(argv[i], "--output") == 0 ||
             std::strcmp(argv[i], "-o") == 0 ||
             std::strcmp(argv[i], "--max-synced-pairs") == 0 ||
             std::strcmp(argv[i], "--stop-after-triggers") == 0 ||
@@ -170,10 +256,15 @@ static std::string getPositional(int argc, char *argv[]) {
             std::strcmp(argv[i], "--color-auto-exposure") == 0 ||
             std::strcmp(argv[i], "--color-exposure") == 0 ||
             std::strcmp(argv[i], "--color-gain") == 0 ||
+            std::strcmp(argv[i], "--color-brightness") == 0 ||
             std::strcmp(argv[i], "--color-auto-white-balance") == 0 ||
             std::strcmp(argv[i], "--color-white-balance") == 0 ||
+            std::strcmp(argv[i], "--color-sharpness") == 0 ||
+            std::strcmp(argv[i], "--color-saturation") == 0 ||
+            std::strcmp(argv[i], "--color-contrast") == 0 ||
             std::strcmp(argv[i], "--color-auto-exposure-priority") == 0 ||
-            std::strcmp(argv[i], "--color-power-line-frequency") == 0) {
+            std::strcmp(argv[i], "--color-power-line-frequency") == 0 ||
+            std::strcmp(argv[i], "--color-hdr") == 0) {
             ++i;  // skip the value after --output/-o
             continue;
         }
@@ -342,10 +433,33 @@ int main(int argc, char *argv[]) {
     Log::info("Main", "Command line: " + commandLine.str());
 
     // ── Parse arguments ─────────────────────────────────────────────────
-    bool storeEnabled   = hasFlag(argc, argv, "--store");
-    bool displayEnabled = !hasFlag(argc, argv, "--no-display");
-    std::string outputRoot = getFlagValue(argc, argv, "--output",
-                             getFlagValue(argc, argv, "-o", "./output"));
+    CaptureFileConfig fileConfig;
+    const std::string configPath = getFlagValue(argc, argv, "--config", "");
+    if (!configPath.empty()) {
+        try {
+            fileConfig = loadCaptureConfig(configPath);
+            Log::info("Main", "Loaded config: " + configPath);
+        }
+        catch (const std::exception &e) {
+            Log::error("Main", std::string("Config load failed: ") + e.what());
+            return 2;
+        }
+    }
+
+    bool storeEnabled = fileConfig.store.value_or(false);
+    if (hasFlag(argc, argv, "--store")) storeEnabled = true;
+    if (hasFlag(argc, argv, "--no-store")) storeEnabled = false;
+
+    bool displayEnabled = fileConfig.display.value_or(true);
+    if (hasFlag(argc, argv, "--display")) displayEnabled = true;
+    if (hasFlag(argc, argv, "--no-display")) displayEnabled = false;
+
+    std::string outputRoot = fileConfig.outputRoot.value_or("./output");
+    if (hasFlag(argc, argv, "--output")) {
+        outputRoot = getFlagValue(argc, argv, "--output", outputRoot);
+    } else if (hasFlag(argc, argv, "-o")) {
+        outputRoot = getFlagValue(argc, argv, "-o", outputRoot);
+    }
     int64_t maxSyncedPairs = getInt64FlagValue(argc, argv, "--max-synced-pairs", 0);
     int64_t stopAfterTriggers = getInt64FlagValue(argc, argv, "--stop-after-triggers", 0);
     int64_t hdf5Workers = getInt64FlagValue(argc, argv, "--hdf5-workers", 4);
@@ -375,7 +489,8 @@ int main(int argc, char *argv[]) {
     // ════════════════════════════════════════════════════════════════════
     std::unique_ptr<OrbbecProcessor> orbbec;
     try {
-        OrbbecColorControlConfig colorControl = parseColorControlConfig(argc, argv);
+        OrbbecColorControlConfig colorControl = parseColorControlConfig(
+            argc, argv, fileConfig.color);
         orbbec = std::make_unique<OrbbecProcessor>(colorControl);
         orbbec->start();  // launches the processing thread
     }
