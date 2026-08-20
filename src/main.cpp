@@ -107,6 +107,7 @@ struct CaptureFileConfig {
     std::optional<bool> display;
     std::optional<std::string> outputRoot;
     OrbbecColorControlConfig color;
+    PropheseeBiasConfig eventBiases;
 };
 
 static std::optional<int32_t> getConfigInt32(const cv::FileNode &parent,
@@ -163,6 +164,19 @@ static CaptureFileConfig loadCaptureConfig(const std::string &path) {
         cfg.color.contrast = getConfigInt32(color, "contrast");
         cfg.color.powerLineFrequency = getConfigInt32(color, "power_line_frequency");
         cfg.color.hdr = getConfigBool(color, "hdr");
+    }
+
+    const cv::FileNode event = storage["event"];
+    if (!event.empty()) {
+        const cv::FileNode biases = event["biases"];
+        if (!biases.empty()) {
+            cfg.eventBiases.diffOn = getConfigInt32(biases, "bias_diff_on");
+            cfg.eventBiases.diffOff = getConfigInt32(biases, "bias_diff_off");
+            cfg.eventBiases.fo = getConfigInt32(biases, "bias_fo");
+            cfg.eventBiases.hpf = getConfigInt32(biases, "bias_hpf");
+            cfg.eventBiases.refr = getConfigInt32(biases, "bias_refr");
+            cfg.eventBiases.diff = getConfigInt32(biases, "bias_diff");
+        }
     }
     return cfg;
 }
@@ -513,10 +527,12 @@ int main(int argc, char *argv[]) {
     try {
         if (!rawFile.empty()) {
             prophesee = std::make_unique<PropheseeProcessor>(33000, rawFile,
-                                                             displayEnabled);
+                                                             displayEnabled,
+                                                             fileConfig.eventBiases);
         } else {
             prophesee = std::make_unique<PropheseeProcessor>(33000, "",
-                                                             displayEnabled);
+                                                             displayEnabled,
+                                                             fileConfig.eventBiases);
         }
         prophesee->start();  // launches the processing thread
         hasEventCam = true;

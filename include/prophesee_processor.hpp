@@ -11,6 +11,8 @@
 #include <limits>
 #include <condition_variable>
 #include <memory>
+#include <optional>
+#include <string>
 #include <type_traits>
 #include <cstddef>
 
@@ -41,6 +43,15 @@ static_assert(sizeof(CdEvent) == 16,
 static_assert(offsetof(CdEvent, x) == 0 && offsetof(CdEvent, y) == 2 &&
               offsetof(CdEvent, p) == 4 && offsetof(CdEvent, t) == 8,
               "Unexpected Metavision EventCD field layout");
+
+struct PropheseeBiasConfig {
+    std::optional<int32_t> diffOn;
+    std::optional<int32_t> diffOff;
+    std::optional<int32_t> fo;
+    std::optional<int32_t> hpf;
+    std::optional<int32_t> refr;
+    std::optional<int32_t> diff;
+};
 
 enum class EventDropReason : uint8_t {
     None = 0,
@@ -112,7 +123,7 @@ struct CdFrameData {
  *        2. Periodic CD frames (CdFrameData) – for real-time visualisation.
  *
  *        Configuration mirrors the Python PropheseeCamera class:
- *          - Biases: diff_on=76, diff_off=20
+ *          - Runtime-configurable sensor biases
  *          - ERC enabled at 20 M events/sec
  *          - External trigger on MAIN channel
  *          - PeriodicFrameGenerationAlgorithm (accumulation 33 000 µs, 30 fps)
@@ -126,7 +137,8 @@ public:
      */
     explicit PropheseeProcessor(int accumulationTimeUs = 33000,
                                 const std::string &filePath = "",
-                                bool previewEnabled = true);
+                                bool previewEnabled = true,
+                                PropheseeBiasConfig biasConfig = {});
     ~PropheseeProcessor();
 
     /// Start the processing thread.  Non-blocking.
@@ -175,6 +187,7 @@ private:
     int accumulationTimeUs_;
     std::string filePath_;
     bool previewEnabled_ = true;
+    PropheseeBiasConfig biasConfig_;
     std::unique_ptr<Metavision::PeriodicFrameGenerationAlgorithm> frameGenerator_;
 
     // ── Stats (readable from SyncProcessor monitor) ─────────────────────

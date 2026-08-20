@@ -59,10 +59,12 @@ int64_t histogramPercentile(const std::array<uint64_t, N> &counts,
 
 PropheseeProcessor::PropheseeProcessor(int accumulationTimeUs,
                                        const std::string &filePath,
-                                       bool previewEnabled)
+                                       bool previewEnabled,
+                                       PropheseeBiasConfig biasConfig)
     : accumulationTimeUs_(accumulationTimeUs)
     , filePath_(filePath)
-    , previewEnabled_(previewEnabled) {
+    , previewEnabled_(previewEnabled)
+    , biasConfig_(std::move(biasConfig)) {
     if (filePath_.empty()) {
         cam_ = Metavision::Camera::from_first_available();
     } else {
@@ -78,9 +80,40 @@ PropheseeProcessor::PropheseeProcessor(int accumulationTimeUs,
     try {
         auto *biases = cam_.biases().get_facility();
         if (biases) {
-            biases->set("bias_diff_on", 76);
-            biases->set("bias_diff_off", 20);
-            Log::info("Prophesee", "Biases set: diff_on=76, diff_off=20");
+            auto setBias = [biases](const char *name, const std::optional<int32_t> &value) {
+                if (!value) return;
+
+                try {
+                    if (!biases->set(name, *value)) {
+                        Log::warn("Prophesee", std::string("Could not set ") + name
+                                  + "=" + std::to_string(*value));
+                        return;
+                    }
+
+                    const int readback = biases->get(name);
+                    if (readback != *value) {
+                        Log::warn("Prophesee", std::string("Bias readback mismatch: ") + name
+                                  + " requested=" + std::to_string(*value)
+                                  + " actual=" + std::to_string(readback));
+                        return;
+                    }
+
+                    Log::info("Prophesee", std::string("Set ") + name
+                              + "=" + std::to_string(readback));
+                } catch (const std::exception &e) {
+                    Log::warn("Prophesee", std::string("Could not set ") + name
+                              + "=" + std::to_string(*value) + ": " + e.what());
+                }
+            };
+
+            setBias("bias_diff_on", biasConfig_.diffOn);
+            setBias("bias_diff_off", biasConfig_.diffOff);
+            setBias("bias_fo", biasConfig_.fo);
+            setBias("bias_hpf", biasConfig_.hpf);
+            setBias("bias_refr", biasConfig_.refr);
+            setBias("bias_diff", biasConfig_.diff);
+        } else {
+            Log::warn("Prophesee", "Bias facility is not available on this input.");
         }
     } catch (const std::exception &e) {
         Log::warn("Prophesee", std::string("Could not set biases: ") + e.what());

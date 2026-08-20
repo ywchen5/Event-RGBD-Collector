@@ -46,8 +46,9 @@ cmake --build build
 
 Production capture settings are stored in
 [`config/capture_config.json`](config/capture_config.json) and are read at
-runtime. The default configuration fixes RGB exposure, gain, white balance and
-ISP parameters so they remain consistent throughout a reconstruction sequence.
+runtime. The default configuration fixes the event-camera biases together with
+RGB exposure, gain, white balance and ISP parameters so they remain consistent
+throughout a reconstruction sequence.
 
 The output path is relative to the directory from which the program is
 started. Edit the JSON file to change capture parameters or the output folder;

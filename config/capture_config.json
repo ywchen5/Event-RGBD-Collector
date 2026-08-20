@@ -3,12 +3,21 @@
   "capture": {
     "store": 1,
     "display": 1,
-    "output": "./output"
+    "output": "../data/data820"
+  },
+  "event": {
+    "biases": {
+      "bias_diff_on": 76,
+      "bias_diff_off": 20,
+      "bias_fo": 0,
+      "bias_hpf": 0,
+      "bias_refr": 0
+    }
   },
   "color": {
     "auto_exposure": 0,
-    "exposure": 100,
-    "gain": 32,
+    "exposure": 30,
+    "gain": 0,
     "auto_white_balance": 0,
     "white_balance": 4600,
     "brightness": 10,
