@@ -162,6 +162,7 @@ static CaptureFileConfig loadCaptureConfig(const std::string &path) {
         cfg.color.sharpness = getConfigInt32(color, "sharpness");
         cfg.color.saturation = getConfigInt32(color, "saturation");
         cfg.color.contrast = getConfigInt32(color, "contrast");
+        cfg.color.autoExposurePriority = getConfigInt32(color, "auto_exposure_priority");
         cfg.color.powerLineFrequency = getConfigInt32(color, "power_line_frequency");
         cfg.color.hdr = getConfigBool(color, "hdr");
     }
@@ -510,7 +511,6 @@ int main(int argc, char *argv[]) {
     }
     catch (const std::exception &e) {
         Log::error("Main", std::string("Orbbec camera initialization failed: ") + e.what());
-        Log::error("Main", "Check device connection/power, firmware, and metadata registration on Windows.");
         return 2;
     }
     catch (...) {

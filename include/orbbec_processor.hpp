@@ -9,7 +9,6 @@
 #include <vector>
 #include <deque>
 #include <cstring>
-#include <array>
 #include <string>
 #include <optional>
 
@@ -17,20 +16,6 @@
 #include "libobsensor/ObSensor.hpp"
 #include "libobsensor/hpp/Error.hpp"
 
-struct OrbbecMetadataSnapshot {
-    uint32_t metadataSize = 0;
-    std::string metadataHex;
-    std::array<int64_t, static_cast<size_t>(OB_FRAME_METADATA_TYPE_COUNT)> values{};
-    int64_t timestamp = -1;
-    int64_t sensorTimestamp = -1;
-    int64_t frameNumber = -1;
-    int64_t autoExposure = -1;
-    int64_t exposure = -1;
-    int64_t gain = -1;
-    int64_t actualFrameRate = -1;
-    int64_t frameRate = -1;
-    int64_t gpioInputData = -1;
-};
 
 struct OrbbecColorControlConfig {
     // Verbose property enumeration is available for dedicated camera
@@ -93,19 +78,6 @@ struct OrbbecFrameData {
     int64_t hostArrivalTimestampUs = 0;
     uint64_t producedSeq = 0;
 
-    OrbbecMetadataSnapshot colorMetadata;
-    OrbbecMetadataSnapshot depthMetadata;
-    OrbbecMetadataSnapshot rawColorMetadata;
-    OrbbecMetadataSnapshot rawDepthMetadata;
-
-    int32_t colorAutoExposure = -1;
-    int32_t colorExposure = -1;
-    int32_t colorGain = -1;
-    int32_t colorAutoWhiteBalance = -1;
-    int32_t colorWhiteBalance = -1;
-    int32_t colorAutoExposurePriority = -1;
-    int32_t colorPowerLineFrequency = -1;
-
     bool valid = false;
 };
 
@@ -152,8 +124,8 @@ private:
     void processingLoop();
     void logSupportedDeviceProperties() const;
     void applyColorControl();
-    int32_t readIntPropertyOrDefault(OBPropertyID propertyId, int32_t defaultValue = -1) const;
-    int32_t readBoolPropertyOrDefault(OBPropertyID propertyId, int32_t defaultValue = -1) const;
+    void validateColorControls(bool exposureOnly = false) const;
+    void readColorControls(const char *stage) const;
 
     // ── OrbbecSDK objects ──────────────────────────────────────────────
     std::shared_ptr<ob::Pipeline>          pipeline_;

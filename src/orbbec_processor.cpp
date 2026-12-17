@@ -3,75 +3,16 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <iomanip>
+#include <stdexcept>
 #include <sstream>
 #include <vector>
+#include <type_traits>
 
 namespace {
 
 int64_t steadyNowUs() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-int64_t readMetadataOrDefault(const std::shared_ptr<ob::Frame> &frame,
-                              OBFrameMetadataType type) {
-    if (!frame) return -1;
-    try {
-        if (frame->hasMetadata(type)) {
-            return frame->getMetadataValue(type);
-        }
-    }
-    catch (...) {
-    }
-    return -1;
-}
-
-std::string metadataToHex(const std::shared_ptr<ob::Frame> &frame) {
-    if (!frame) return "";
-    try {
-        const uint32_t size = frame->getMetadataSize();
-        const uint8_t *metadata = frame->getMetadata();
-        if (!metadata || size == 0) return "";
-
-        std::ostringstream oss;
-        oss << std::hex << std::setfill('0');
-        for (uint32_t i = 0; i < size; ++i) {
-            oss << std::setw(2) << static_cast<int>(metadata[i]);
-        }
-        return oss.str();
-    }
-    catch (...) {
-        return "";
-    }
-}
-
-OrbbecMetadataSnapshot readMetadataSnapshot(const std::shared_ptr<ob::Frame> &frame) {
-    OrbbecMetadataSnapshot meta;
-    meta.values.fill(-1);
-    if (frame) {
-        try {
-            meta.metadataSize = frame->getMetadataSize();
-        }
-        catch (...) {
-            meta.metadataSize = 0;
-        }
-        meta.metadataHex = metadataToHex(frame);
-        for (uint32_t i = 0; i < static_cast<uint32_t>(OB_FRAME_METADATA_TYPE_COUNT); ++i) {
-            const auto type = static_cast<OBFrameMetadataType>(i);
-            meta.values[i] = readMetadataOrDefault(frame, type);
-        }
-    }
-    meta.timestamp = readMetadataOrDefault(frame, OB_FRAME_METADATA_TYPE_TIMESTAMP);
-    meta.sensorTimestamp = readMetadataOrDefault(frame, OB_FRAME_METADATA_TYPE_SENSOR_TIMESTAMP);
-    meta.frameNumber = readMetadataOrDefault(frame, OB_FRAME_METADATA_TYPE_FRAME_NUMBER);
-    meta.autoExposure = readMetadataOrDefault(frame, OB_FRAME_METADATA_TYPE_AUTO_EXPOSURE);
-    meta.exposure = readMetadataOrDefault(frame, OB_FRAME_METADATA_TYPE_EXPOSURE);
-    meta.gain = readMetadataOrDefault(frame, OB_FRAME_METADATA_TYPE_GAIN);
-    meta.actualFrameRate = readMetadataOrDefault(frame, OB_FRAME_METADATA_TYPE_ACTUAL_FRAME_RATE);
-    meta.frameRate = readMetadataOrDefault(frame, OB_FRAME_METADATA_TYPE_FRAME_RATE);
-    meta.gpioInputData = readMetadataOrDefault(frame, OB_FRAME_METADATA_TYPE_GPIO_INPUT_DATA);
-    return meta;
 }
 
 std::string permissionToString(OBPermissionType permission) {
@@ -116,6 +57,23 @@ std::string boolRangeToString(const OBBoolPropertyRange &range) {
     return oss.str();
 }
 
+// Keep property IDs, value types and order identical for writes and readbacks.
+template<class Visitor>
+void visitColorControls(Visitor visit) {
+    visit("auto_exposure", OB_PROP_COLOR_AUTO_EXPOSURE_BOOL, &OrbbecColorControlConfig::autoExposure);
+    visit("exposure", OB_PROP_COLOR_EXPOSURE_INT, &OrbbecColorControlConfig::exposure);
+    visit("gain", OB_PROP_COLOR_GAIN_INT, &OrbbecColorControlConfig::gain);
+    visit("brightness", OB_PROP_COLOR_BRIGHTNESS_INT, &OrbbecColorControlConfig::brightness);
+    visit("auto_white_balance", OB_PROP_COLOR_AUTO_WHITE_BALANCE_BOOL, &OrbbecColorControlConfig::autoWhiteBalance);
+    visit("white_balance", OB_PROP_COLOR_WHITE_BALANCE_INT, &OrbbecColorControlConfig::whiteBalance);
+    visit("sharpness", OB_PROP_COLOR_SHARPNESS_INT, &OrbbecColorControlConfig::sharpness);
+    visit("saturation", OB_PROP_COLOR_SATURATION_INT, &OrbbecColorControlConfig::saturation);
+    visit("contrast", OB_PROP_COLOR_CONTRAST_INT, &OrbbecColorControlConfig::contrast);
+    visit("auto_exposure_priority", OB_PROP_COLOR_AUTO_EXPOSURE_PRIORITY_INT, &OrbbecColorControlConfig::autoExposurePriority);
+    visit("power_line_frequency", OB_PROP_COLOR_POWER_LINE_FREQUENCY_INT, &OrbbecColorControlConfig::powerLineFrequency);
+    visit("hdr", OB_PROP_COLOR_HDR_BOOL, &OrbbecColorControlConfig::hdr);
+}
+
 } // namespace
 
 // ============================================================================
@@ -124,6 +82,17 @@ std::string boolRangeToString(const OBBoolPropertyRange &range) {
 
 OrbbecProcessor::OrbbecProcessor(const OrbbecColorControlConfig &colorControl)
     : colorControl_(colorControl) {
+    // Resolve the merged JSON/CLI settings once for validation, writes and readback.
+    if (colorControl_.autoExposure.value_or(false) && (colorControl_.exposure || colorControl_.gain)) {
+        Log::info("Orbbec", "AE enabled: ignoring manual exposure and gain");
+        colorControl_.exposure.reset();
+        colorControl_.gain.reset();
+    }
+    if (colorControl_.autoWhiteBalance.value_or(false) && colorControl_.whiteBalance) {
+        Log::info("Orbbec", "AWB enabled: ignoring manual white_balance");
+        colorControl_.whiteBalance.reset();
+    }
+
     // ── Create pipeline & obtain device ────────────────────────────────
     pipeline_ = std::make_shared<ob::Pipeline>();
     device_   = pipeline_->getDevice();
@@ -234,6 +203,10 @@ OrbbecProcessor::OrbbecProcessor(const OrbbecColorControlConfig &colorControl)
     config_->setFrameAggregateOutputMode(OB_FRAME_AGGREGATE_OUTPUT_ALL_TYPE_FRAME_REQUIRE);
     pipeline_->enableFrameSync();
     pipeline_->start(config_);
+    if (hasColor_) {
+        validateColorControls(true);
+        readColorControls("after_start");
+    }
 
     // ── Software Align filter (Depth→Color) ────────────────────────
     alignFilter_ = std::make_unique<ob::Align>(OB_STREAM_COLOR);
@@ -347,114 +320,93 @@ void OrbbecProcessor::logSupportedDeviceProperties() const {
     }
 }
 
+void OrbbecProcessor::validateColorControls(bool exposureOnly) const {
+    visitColorControls([&](const char *name, OBPropertyID id, auto member) {
+        const auto requested = colorControl_.*member;
+        if (!requested || (exposureOnly && id != OB_PROP_COLOR_EXPOSURE_INT)) return;
+        if constexpr (!std::is_same_v<decltype(*requested), const bool &>) {
+            OBIntPropertyRange range{};
+            try {
+                range = device_->getIntPropertyRange(id);
+            } catch (const std::exception &e) {
+                throw std::runtime_error(std::string("Cannot validate color.") + name + ": " + e.what());
+            }
+            std::ostringstream msg;
+            msg << (exposureOnly ? "after_start" : "preflight") << " color." << name
+                << " requested=" << *requested << " min=" << range.min << " max=" << range.max
+                << " step=" << range.step << " default=" << range.def;
+            if (*requested < range.min || *requested > range.max)
+                throw std::invalid_argument(msg.str() + " OUT_OF_RANGE");
+            if (range.step > 0 && (static_cast<int64_t>(*requested) - range.min) % range.step != 0)
+                throw std::invalid_argument(msg.str() + " STEP_MISMATCH");
+            Log::info("Orbbec", msg.str());
+        }
+    });
+}
+
 void OrbbecProcessor::applyColorControl() {
     if (!device_) return;
-
-    auto setBool = [this](OBPropertyID id, bool value, const std::string &name) {
+    // Validate the entire request before changing even the first ISP property.
+    validateColorControls();
+    visitColorControls([&](const char *name, OBPropertyID id, auto member) {
+        const auto requested = colorControl_.*member;
+        if (!requested) return;
+        const auto description = std::string("color_") + name + "=" + std::to_string(*requested);
         try {
             if (!device_->isPropertySupported(id, OB_PERMISSION_WRITE) &&
                 !device_->isPropertySupported(id, OB_PERMISSION_READ_WRITE)) {
-                Log::warn("Orbbec", name + " is not writable on this device.");
+                Log::warn("Orbbec", "Not writable: " + description);
                 return;
             }
-            device_->setBoolProperty(id, value);
-            Log::info("Orbbec", "Set " + name + "=" + std::to_string(value));
+            if constexpr (std::is_same_v<decltype(*requested), const bool &>)
+                device_->setBoolProperty(id, *requested);
+            else
+                device_->setIntProperty(id, *requested);
+            Log::info("Orbbec", "Requested " + description);
+        } catch (const std::exception &e) {
+            Log::warn("Orbbec", "Failed to set " + description + ": " + e.what());
         }
-        catch (const std::exception &e) {
-            Log::warn("Orbbec", "Failed to set " + name + ": " + e.what());
-        }
-    };
-    auto setInt = [this](OBPropertyID id, int32_t value, const std::string &name) {
+    });
+    readColorControls("before_start");
+}
+
+void OrbbecProcessor::readColorControls(const char *stage) const {
+    OrbbecColorControlConfig result;
+    visitColorControls([&](const char *name, OBPropertyID id, auto member) {
+        const auto requested = colorControl_.*member;
+        auto &value = result.*member;
+        std::ostringstream msg;
+        msg << "RGB ISP stage=" << stage << " control=" << name
+            << " requested=" << (requested ? std::to_string(*requested) : "unset");
+        bool warn = false;
         try {
-            if (!device_->isPropertySupported(id, OB_PERMISSION_WRITE) &&
+            if (!device_->isPropertySupported(id, OB_PERMISSION_READ) &&
                 !device_->isPropertySupported(id, OB_PERMISSION_READ_WRITE)) {
-                Log::warn("Orbbec", name + " is not writable on this device.");
+                msg << " NOT_READABLE";
+                if (requested) Log::warn("Orbbec", msg.str());
+                else Log::info("Orbbec", msg.str());
                 return;
             }
-            device_->setIntProperty(id, value);
-            Log::info("Orbbec", "Set " + name + "=" + std::to_string(value));
+            if constexpr (std::is_same_v<decltype(*requested), const bool &>)
+                value = device_->getBoolProperty(id);
+            else
+                value = device_->getIntProperty(id);
+            msg << " property=" << *value;
+            if (requested && *requested != *value) {
+                msg << " PROPERTY_MISMATCH";
+                warn = true;
+            }
+        } catch (const std::exception &e) {
+            Log::warn("Orbbec", msg.str() + " READ_FAILED: " + e.what());
+            return;
         }
-        catch (const std::exception &e) {
-            Log::warn("Orbbec", "Failed to set " + name + ": " + e.what());
-        }
-    };
-
-    if (colorControl_.autoExposure) {
-        setBool(OB_PROP_COLOR_AUTO_EXPOSURE_BOOL, *colorControl_.autoExposure, "color_auto_exposure");
-    }
-    if (colorControl_.exposure) {
-        setInt(OB_PROP_COLOR_EXPOSURE_INT, *colorControl_.exposure, "color_exposure");
-    }
-    if (colorControl_.gain) {
-        setInt(OB_PROP_COLOR_GAIN_INT, *colorControl_.gain, "color_gain");
-    }
-    if (colorControl_.brightness) {
-        setInt(OB_PROP_COLOR_BRIGHTNESS_INT, *colorControl_.brightness, "color_brightness");
-    }
-    if (colorControl_.autoWhiteBalance) {
-        setBool(OB_PROP_COLOR_AUTO_WHITE_BALANCE_BOOL, *colorControl_.autoWhiteBalance, "color_auto_white_balance");
-    }
-    if (colorControl_.whiteBalance) {
-        setInt(OB_PROP_COLOR_WHITE_BALANCE_INT, *colorControl_.whiteBalance, "color_white_balance");
-    }
-    if (colorControl_.sharpness) {
-        setInt(OB_PROP_COLOR_SHARPNESS_INT, *colorControl_.sharpness, "color_sharpness");
-    }
-    if (colorControl_.saturation) {
-        setInt(OB_PROP_COLOR_SATURATION_INT, *colorControl_.saturation, "color_saturation");
-    }
-    if (colorControl_.contrast) {
-        setInt(OB_PROP_COLOR_CONTRAST_INT, *colorControl_.contrast, "color_contrast");
-    }
-    if (colorControl_.autoExposurePriority) {
-        setInt(OB_PROP_COLOR_AUTO_EXPOSURE_PRIORITY_INT, *colorControl_.autoExposurePriority, "color_auto_exposure_priority");
-    }
-    if (colorControl_.powerLineFrequency) {
-        setInt(OB_PROP_COLOR_POWER_LINE_FREQUENCY_INT, *colorControl_.powerLineFrequency, "color_power_line_frequency");
-    }
-    if (colorControl_.hdr) {
-        setBool(OB_PROP_COLOR_HDR_BOOL, *colorControl_.hdr, "color_hdr");
-    }
-
-    Log::info("Orbbec", "Color property snapshot after config: auto_exposure="
-              + std::to_string(readBoolPropertyOrDefault(OB_PROP_COLOR_AUTO_EXPOSURE_BOOL))
-              + " exposure=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_EXPOSURE_INT))
-              + " gain=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_GAIN_INT))
-              + " brightness=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_BRIGHTNESS_INT))
-              + " auto_wb=" + std::to_string(readBoolPropertyOrDefault(OB_PROP_COLOR_AUTO_WHITE_BALANCE_BOOL))
-              + " wb=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_WHITE_BALANCE_INT))
-              + " sharpness=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_SHARPNESS_INT))
-              + " saturation=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_SATURATION_INT))
-              + " contrast=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_CONTRAST_INT))
-              + " ae_priority=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_AUTO_EXPOSURE_PRIORITY_INT))
-              + " power_line_frequency=" + std::to_string(readIntPropertyOrDefault(OB_PROP_COLOR_POWER_LINE_FREQUENCY_INT))
-              + " hdr=" + std::to_string(readBoolPropertyOrDefault(OB_PROP_COLOR_HDR_BOOL)));
-}
-
-int32_t OrbbecProcessor::readIntPropertyOrDefault(OBPropertyID propertyId, int32_t defaultValue) const {
-    if (!device_) return defaultValue;
-    try {
-        if (device_->isPropertySupported(propertyId, OB_PERMISSION_READ) ||
-            device_->isPropertySupported(propertyId, OB_PERMISSION_READ_WRITE)) {
-            return device_->getIntProperty(propertyId);
-        }
-    }
-    catch (...) {
-    }
-    return defaultValue;
-}
-
-int32_t OrbbecProcessor::readBoolPropertyOrDefault(OBPropertyID propertyId, int32_t defaultValue) const {
-    if (!device_) return defaultValue;
-    try {
-        if (device_->isPropertySupported(propertyId, OB_PERMISSION_READ) ||
-            device_->isPropertySupported(propertyId, OB_PERMISSION_READ_WRITE)) {
-            return device_->getBoolProperty(propertyId) ? 1 : 0;
-        }
-    }
-    catch (...) {
-    }
-    return defaultValue;
+        if (warn) Log::warn("Orbbec", msg.str());
+        else Log::info("Orbbec", msg.str());
+    });
+    if (result.autoExposure.value_or(false) && (colorControl_.exposure || colorControl_.gain))
+        Log::warn("Orbbec", "AE enabled with manual exposure/gain request");
+    if (result.autoWhiteBalance.value_or(false) && colorControl_.whiteBalance)
+        Log::warn("Orbbec", "AWB enabled with manual white balance request");
 }
 
 // ============================================================================
@@ -467,14 +419,7 @@ void OrbbecProcessor::processingLoop() {
     uint64_t fpsFrameCount = 0;
     auto     fpsStartTime  = std::chrono::steady_clock::now();
     constexpr double FPS_LOG_INTERVAL_SEC = 5.0;
-    constexpr uint64_t PROPERTY_SAMPLE_INTERVAL_FRAMES = 30;
-    int32_t cachedColorAutoExposure = readBoolPropertyOrDefault(OB_PROP_COLOR_AUTO_EXPOSURE_BOOL);
-    int32_t cachedColorExposure = readIntPropertyOrDefault(OB_PROP_COLOR_EXPOSURE_INT);
-    int32_t cachedColorGain = readIntPropertyOrDefault(OB_PROP_COLOR_GAIN_INT);
-    int32_t cachedColorAutoWhiteBalance = readBoolPropertyOrDefault(OB_PROP_COLOR_AUTO_WHITE_BALANCE_BOOL);
-    int32_t cachedColorWhiteBalance = readIntPropertyOrDefault(OB_PROP_COLOR_WHITE_BALANCE_INT);
-    int32_t cachedColorAutoExposurePriority = readIntPropertyOrDefault(OB_PROP_COLOR_AUTO_EXPOSURE_PRIORITY_INT);
-    int32_t cachedColorPowerLineFrequency = readIntPropertyOrDefault(OB_PROP_COLOR_POWER_LINE_FREQUENCY_INT);
+    uint64_t framesSeen = 0;
 
     while (!stopRequested_.load()) {
         try {
@@ -518,10 +463,6 @@ void OrbbecProcessor::processingLoop() {
             // ── Timestamps ─────────────────────────────────────────────
             uint64_t oColorTs = colorFrame->timeStampUs();
             uint64_t oDepthTs = depthFrame->timeStampUs();
-            const auto colorMeta = readMetadataSnapshot(colorFrame);
-            const auto depthMeta = readMetadataSnapshot(depthFrame);
-            const auto rawColorMeta = readMetadataSnapshot(rawColor);
-            const auto rawDepthMeta = readMetadataSnapshot(rawDepth);
             const int64_t rawDeltaUs = static_cast<int64_t>(rawColor->timeStampUs())
                                      - static_cast<int64_t>(rawDepth->timeStampUs());
             const int64_t alignedDeltaUs = static_cast<int64_t>(oColorTs)
@@ -532,14 +473,10 @@ void OrbbecProcessor::processingLoop() {
                          + std::to_string(rawDeltaUs) + " us aligned_delta="
                          + std::to_string(alignedDeltaUs) + " us");
             }
-            if (fpsFrameCount % PROPERTY_SAMPLE_INTERVAL_FRAMES == 0) {
-                cachedColorAutoExposure = readBoolPropertyOrDefault(OB_PROP_COLOR_AUTO_EXPOSURE_BOOL, cachedColorAutoExposure);
-                cachedColorExposure = readIntPropertyOrDefault(OB_PROP_COLOR_EXPOSURE_INT, cachedColorExposure);
-                cachedColorGain = readIntPropertyOrDefault(OB_PROP_COLOR_GAIN_INT, cachedColorGain);
-                cachedColorAutoWhiteBalance = readBoolPropertyOrDefault(OB_PROP_COLOR_AUTO_WHITE_BALANCE_BOOL, cachedColorAutoWhiteBalance);
-                cachedColorWhiteBalance = readIntPropertyOrDefault(OB_PROP_COLOR_WHITE_BALANCE_INT, cachedColorWhiteBalance);
-                cachedColorAutoExposurePriority = readIntPropertyOrDefault(OB_PROP_COLOR_AUTO_EXPOSURE_PRIORITY_INT, cachedColorAutoExposurePriority);
-                cachedColorPowerLineFrequency = readIntPropertyOrDefault(OB_PROP_COLOR_POWER_LINE_FREQUENCY_INT, cachedColorPowerLineFrequency);
+            // Keep SDK control transfers out of steady-state capture.
+            ++framesSeen;
+            if (framesSeen == 1 || framesSeen == 30) {
+                readColorControls(framesSeen == 1 ? "first_aligned_pair" : "aligned_pair_30");
             }
 
             // ── Color → raw bytes ──────────────────────────────────────
@@ -594,18 +531,6 @@ void OrbbecProcessor::processingLoop() {
                 frame.rawColorGlobalTimestampUs = rawColor->globalTimeStampUs();
                 frame.rawDepthGlobalTimestampUs = rawDepth->globalTimeStampUs();
                 frame.hostArrivalTimestampUs = hostArrivalUs;
-                frame.colorMetadata = colorMeta;
-                frame.depthMetadata = depthMeta;
-                frame.rawColorMetadata = rawColorMeta;
-                frame.rawDepthMetadata = rawDepthMeta;
-                frame.colorAutoExposure = cachedColorAutoExposure;
-                frame.colorExposure = cachedColorExposure;
-                frame.colorGain = cachedColorGain;
-                frame.colorAutoWhiteBalance = cachedColorAutoWhiteBalance;
-                frame.colorWhiteBalance = cachedColorWhiteBalance;
-                frame.colorAutoExposurePriority = cachedColorAutoExposurePriority;
-                frame.colorPowerLineFrequency = cachedColorPowerLineFrequency;
-
                 frame.valid = true;
                 frame.producedSeq = producedFrameCount_.fetch_add(1) + 1;
 

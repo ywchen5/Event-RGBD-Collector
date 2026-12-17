@@ -44,20 +44,35 @@ cmake --build build
 
 ## Configuration
 
-Production capture settings are stored in
-[`config/capture_config.json`](config/capture_config.json) and are read at
-runtime. The default configuration fixes the event-camera biases together with
-RGB exposure, gain, white balance and ISP parameters so they remain consistent
-throughout a reconstruction sequence.
+Pass [`config/capture_config.json`](config/capture_config.json) with `--config`.
+Changes take effect on the next start. Command-line options override matching
+JSON settings. Use `1` for on and `0` for off.
 
-The output path is relative to the directory from which the program is
-started. Edit the JSON file to change capture parameters or the output folder;
-recompilation is not required.
+| Section | Keys | Effect |
+|---|---|---|
+| `capture` | `store`, `display` | Enable recording and live preview independently. |
+| `capture` | `output` | Session root. Relative paths resolve from the working directory. |
+| `event.biases` | `bias_diff_on`, `bias_diff_off` | Contrast thresholds for brightening and darkening events. |
+| `event.biases` | `bias_fo`, `bias_hpf`, `bias_refr` | Low-pass cutoff, high-pass cutoff and pixel refractory period. EVK4 bias values are offsets from factory settings. |
+| `color` | `auto_exposure` | When enabled, the collector ignores both `exposure` and `gain`. |
+| `color` | `exposure`, `gain` | Manual exposure in 100 us steps (`100` = 10 ms, `300` = 30 ms). Gain in 0.3 dB steps (0–80). |
+| `color` | `auto_white_balance` | When enabled, the collector ignores `white_balance`. |
+| `color` | `white_balance` | Manual color temperature, 2000–11000 K in 100 K steps. |
+| `color` | `brightness`, `contrast` | Brightness (1–20) and contrast (1–99). |
+| `color` | `saturation`, `sharpness` | Color saturation (1–255) and edge sharpening (1–40). |
+| `color` | `power_line_frequency` | Flicker control. `0` off, `1` 50 Hz, `2` 60 Hz. |
+| `color` | `hdr` | Enable RGB high dynamic range imaging to preserve detail in bright and dark areas. |
+
+For fixed RGB settings, disable both automatic modes and specify all three
+manual values. The tested Femto Bolt reports an exposure range of 1–300.
+The collector rejects active integer settings outside the device's range or
+step. Check `session.log` for `PROPERTY_MISMATCH` warnings. Property readbacks
+describe device settings, not measured per-frame exposure.
 
 ## Run
 
-Run from the project root so all documented paths remain relative and the
-default output is written to `output/`.
+Run from the project root. Recordings go to `capture.output` unless overridden
+with `--output`.
 
 ### Windows
 
