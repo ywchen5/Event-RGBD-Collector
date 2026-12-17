@@ -8,6 +8,7 @@
 #include <cstring>
 #include <iterator>
 #include <numeric>
+#include <sstream>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -60,11 +61,13 @@ int64_t histogramPercentile(const std::array<uint64_t, N> &counts,
 PropheseeProcessor::PropheseeProcessor(int accumulationTimeUs,
                                        const std::string &filePath,
                                        bool previewEnabled,
-                                       PropheseeBiasConfig biasConfig)
+                                       PropheseeBiasConfig biasConfig,
+                                       PropheseeErcConfig ercConfig)
     : accumulationTimeUs_(accumulationTimeUs)
     , filePath_(filePath)
     , previewEnabled_(previewEnabled)
-    , biasConfig_(std::move(biasConfig)) {
+    , biasConfig_(std::move(biasConfig))
+    , ercConfig_(ercConfig) {
     if (filePath_.empty()) {
         cam_ = Metavision::Camera::from_first_available();
     } else {
@@ -121,9 +124,41 @@ PropheseeProcessor::PropheseeProcessor(int accumulationTimeUs,
 
     try {
         auto &erc = cam_.erc_module();
-        erc.enable(true);
-        erc.set_cd_event_rate(20000000);
-        Log::info("Prophesee", "ERC enabled at 20M events/sec");
+        auto *halErc = erc.get_facility();
+        const uint32_t minRate = halErc ? halErc->get_min_supported_cd_event_rate() : 0;
+        const uint32_t maxRate = halErc ? halErc->get_max_supported_cd_event_rate() : 0;
+        if (ercConfig_.enable) {
+            uint32_t targetRate = ercConfig_.eventRate;
+            if (halErc && maxRate > 0 && targetRate > maxRate) {
+                Log::warn("Prophesee", "Requested ERC rate " + std::to_string(targetRate)
+                          + " exceeds max supported " + std::to_string(maxRate)
+                          + "; clamping to max.");
+                targetRate = maxRate;
+            }
+            if (halErc && minRate > 0 && targetRate < minRate) {
+                Log::warn("Prophesee", "Requested ERC rate " + std::to_string(targetRate)
+                          + " is below min supported " + std::to_string(minRate)
+                          + "; clamping to min.");
+                targetRate = minRate;
+            }
+            erc.enable(true);
+            erc.set_cd_event_rate(targetRate);
+            const uint32_t actualRate = erc.get_cd_event_rate();
+            const uint32_t actualRateM = (actualRate + 500000u) / 1000000u;
+            std::ostringstream oss;
+            oss << "ERC enabled at " << actualRateM << "M events/sec"
+                << " (requested=" << ercConfig_.eventRate
+                << " actual=" << actualRate;
+            if (halErc) {
+                oss << " min=" << minRate << " max=" << maxRate;
+            }
+            oss << ")";
+            Log::info("Prophesee", oss.str());
+        } else {
+            erc.enable(false);
+            Log::info("Prophesee", "ERC disabled (enabled="
+                      + std::to_string(erc.is_enabled() ? 1 : 0) + ")");
+        }
     } catch (const std::exception &e) {
         Log::warn("Prophesee", std::string("Could not configure ERC: ") + e.what());
     }

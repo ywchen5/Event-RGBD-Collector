@@ -108,6 +108,7 @@ struct CaptureFileConfig {
     std::optional<std::string> outputRoot;
     OrbbecColorControlConfig color;
     PropheseeBiasConfig eventBiases;
+    PropheseeErcConfig eventErc;
 };
 
 static std::optional<int32_t> getConfigInt32(const cv::FileNode &parent,
@@ -169,6 +170,18 @@ static CaptureFileConfig loadCaptureConfig(const std::string &path) {
 
     const cv::FileNode event = storage["event"];
     if (!event.empty()) {
+        const cv::FileNode erc = event["erc"];
+        if (!erc.empty()) {
+            if (auto enable = getConfigBool(erc, "enable")) {
+                cfg.eventErc.enable = *enable;
+            }
+            if (auto rate = getConfigInt32(erc, "event_rate")) {
+                if (*rate <= 0) {
+                    throw std::runtime_error("Config key 'event_rate' must be > 0.");
+                }
+                cfg.eventErc.eventRate = static_cast<uint32_t>(*rate);
+            }
+        }
         const cv::FileNode biases = event["biases"];
         if (!biases.empty()) {
             cfg.eventBiases.diffOn = getConfigInt32(biases, "bias_diff_on");
@@ -279,7 +292,9 @@ static std::string getPositional(int argc, char *argv[]) {
             std::strcmp(argv[i], "--color-contrast") == 0 ||
             std::strcmp(argv[i], "--color-auto-exposure-priority") == 0 ||
             std::strcmp(argv[i], "--color-power-line-frequency") == 0 ||
-            std::strcmp(argv[i], "--color-hdr") == 0) {
+            std::strcmp(argv[i], "--color-hdr") == 0 ||
+            std::strcmp(argv[i], "--event-erc-enable") == 0 ||
+            std::strcmp(argv[i], "--event-erc-rate") == 0) {
             ++i;  // skip the value after --output/-o
             continue;
         }
@@ -525,14 +540,27 @@ int main(int argc, char *argv[]) {
     bool hasEventCam = false;
 
     try {
+        PropheseeErcConfig ercConfig = fileConfig.eventErc;
+        if (auto enable = getOptionalBoolFlagValue(argc, argv, "--event-erc-enable")) {
+            ercConfig.enable = *enable;
+        }
+        if (auto rate = getOptionalInt32FlagValue(argc, argv, "--event-erc-rate")) {
+            if (*rate > 0) {
+                ercConfig.eventRate = static_cast<uint32_t>(*rate);
+            } else {
+                Log::warn("Main", "Ignoring non-positive --event-erc-rate.");
+            }
+        }
         if (!rawFile.empty()) {
             prophesee = std::make_unique<PropheseeProcessor>(33000, rawFile,
                                                              displayEnabled,
-                                                             fileConfig.eventBiases);
+                                                             fileConfig.eventBiases,
+                                                             ercConfig);
         } else {
             prophesee = std::make_unique<PropheseeProcessor>(33000, "",
                                                              displayEnabled,
-                                                             fileConfig.eventBiases);
+                                                             fileConfig.eventBiases,
+                                                             ercConfig);
         }
         prophesee->start();  // launches the processing thread
         hasEventCam = true;

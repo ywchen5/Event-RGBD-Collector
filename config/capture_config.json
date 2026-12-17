@@ -6,6 +6,10 @@
     "output": "../data/data820"
   },
   "event": {
+    "erc": {
+      "enable": 1,
+      "event_rate": 80000000
+    },
     "biases": {
       "bias_diff_on": 76,
       "bias_diff_off": 20,

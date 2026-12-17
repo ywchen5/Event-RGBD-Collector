@@ -53,6 +53,11 @@ struct PropheseeBiasConfig {
     std::optional<int32_t> diff;
 };
 
+struct PropheseeErcConfig {
+    bool enable = true;
+    uint32_t eventRate = 80000000;
+};
+
 enum class EventDropReason : uint8_t {
     None = 0,
     CdQueueOverflow,
@@ -138,7 +143,8 @@ public:
     explicit PropheseeProcessor(int accumulationTimeUs = 33000,
                                 const std::string &filePath = "",
                                 bool previewEnabled = true,
-                                PropheseeBiasConfig biasConfig = {});
+                                PropheseeBiasConfig biasConfig = {},
+                                PropheseeErcConfig ercConfig = {});
     ~PropheseeProcessor();
 
     /// Start the processing thread.  Non-blocking.
@@ -188,6 +194,7 @@ private:
     std::string filePath_;
     bool previewEnabled_ = true;
     PropheseeBiasConfig biasConfig_;
+    PropheseeErcConfig ercConfig_;
     std::unique_ptr<Metavision::PeriodicFrameGenerationAlgorithm> frameGenerator_;
 
     // ── Stats (readable from SyncProcessor monitor) ─────────────────────
